@@ -9,9 +9,6 @@ preview = true        # context/preview panel
 show_hidden = false
 accent = "cyan"       # cyan | blue | green | magenta | yellow | red | orange | purple | pink | peach | teal | white | #hex
 
-[keybindings]
-open = "ctrl-shift-t"   # read by `tman init <shell>`; examples: ctrl-g, alt-n
-
 [shell]
 editor = ""           # empty = $VISUAL / $EDITOR / vi
 
@@ -22,9 +19,6 @@ confirm_destructive = true
 #[derive(Deserialize, Clone)]
 #[serde(default)]
 pub struct Ui { pub animations: bool, pub preview: bool, pub show_hidden: bool, pub accent: String }
-#[derive(Deserialize, Clone)]
-#[serde(default)]
-pub struct Keybindings { pub open: String }
 #[derive(Deserialize, Clone, Default)]
 #[serde(default)]
 pub struct Shell { pub editor: String }
@@ -36,13 +30,11 @@ pub struct Safety { pub confirm_destructive: bool }
 pub struct Config {
     pub bookmarks: Vec<String>,
     pub ui: Ui,
-    pub keybindings: Keybindings,
     pub shell: Shell,
     pub safety: Safety,
 }
 
 impl Default for Ui { fn default() -> Self { Ui { animations: true, preview: true, show_hidden: false, accent: "cyan".into() } } }
-impl Default for Keybindings { fn default() -> Self { Keybindings { open: "ctrl-shift-t".into() } } }
 impl Default for Safety { fn default() -> Self { Safety { confirm_destructive: true } } }
 
 pub fn path() -> PathBuf {

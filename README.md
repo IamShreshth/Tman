@@ -16,7 +16,7 @@
 
 </div>
 
-`tman` drops an interactive HUD directly over your shell prompt with `Ctrl+Shift+T` (or `Ctrl+Space`), enabling directory navigation, project workflow execution, history search, and system telemetry without interrupting your active workflow.
+`tman` opens an interactive HUD in your terminal for directory navigation, project workflows, history search, and system telemetry.
 
 ---
 
@@ -35,7 +35,7 @@ source ~/.bashrc  # If using Bash
 ```
 
 ### 3. Launch
-Press `Ctrl+Shift+T` (or `Ctrl+Space`) anywhere in your shell, or run `tman`.
+Type `tman` in your terminal.
 
 ---
 
@@ -64,7 +64,7 @@ echo 'eval "$(tman init zsh)"' >> ~/.zshrc && source ~/.zshrc
 # Fish: mkdir -p ~/.config/fish && echo 'tman init fish | source' >> ~/.config/fish/config.fish
 ```
 
-> **Note on macOS integration:** `pbcopy` (clipboard) and `open` (Finder / default app opener) work out of the box on macOS with zero extra packages. For `Ctrl+Shift+T` in iTerm2, Warp, Kitty, Alacritty, or WezTerm, you can also use `Ctrl+Space` at any time.
+> **Note on macOS integration:** `pbcopy` (clipboard) and `open` (Finder / default app opener) work out of the box on macOS with zero extra packages.
 
 ---
 
@@ -153,9 +153,9 @@ If you installed via `cargo install` instead of `install.sh`, add the shell hook
 | **Zsh** | `echo 'eval "$(tman init zsh)"' >> ~/.zshrc && source ~/.zshrc` |
 | **Fish** | `mkdir -p ~/.config/fish && echo 'tman init fish \| source' >> ~/.config/fish/config.fish && source ~/.config/fish/config.fish` |
 
-> **Note on Linux keybindings:** Most Linux terminal emulators intercept `Ctrl+Shift+T` to open a new tab. `tman` automatically binds **`Ctrl+Space`** alongside `Ctrl+Shift+T` so you can press `Ctrl+Space` out of the box on GNOME Terminal, Konsole, XFCE Terminal, Alacritty, Kitty, and WezTerm.
-
 ---
+
+After installation, type `tman` in a terminal to launch the HUD.
 
 ## Capabilities
 
@@ -166,11 +166,10 @@ If you installed via `cargo install` instead of `install.sh`, add the shell hook
 
 ---
 
-## Keybindings
+## Keyboard Controls
 
 | Key | Context | Action |
 | :--- | :--- | :--- |
-| `Ctrl+Shift+T` / `Ctrl+Space` | Shell | Toggle HUD overlay (`Ctrl+Space` recommended on Linux) |
 | `Up` / `Down` or `j` / `k` | Navigation | Move cursor selection |
 | `Enter` | Any View | Execute selected action / `cd` into folder |
 | `Right` / `l` | File Browser | Open highlighted directory |
@@ -200,6 +199,10 @@ If you installed via `cargo install` instead of `install.sh`, add the shell hook
 
 See [linux.md](linux.md) for Linux-specific details and [docs/requirements.txt](docs/requirements.txt) for technical specifications.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup and pull request guidelines.
+
 ---
 
 ## Alternative Installation
@@ -208,10 +211,9 @@ See [linux.md](linux.md) for Linux-specific details and [docs/requirements.txt](
 ```bash
 cargo install --git https://github.com/IamShreshth/Tman.git --locked
 
-# If using Zsh:
+# Add shell integration for command execution and directory changes:
 echo 'eval "$(tman init zsh)"' >> ~/.zshrc
-
-# If using Bash (default on most Linux distros):
+# Or, for Bash:
 echo 'eval "$(tman init bash)"' >> ~/.bashrc
 ```
 

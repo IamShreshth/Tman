@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>tman — Context-Aware Interactive HUD for Your Terminal</title>
-  <meta name="description" content="tman overlays an interactive HUD directly over your shell prompt with Ctrl+Shift+T or Ctrl+Space. Zero daemons, real-time system telemetry, and workflow discovery in native Rust.">
+  <meta name="description" content="tman opens an interactive terminal HUD for system telemetry, project workflows, and navigation. Zero daemons, built in native Rust.">
   <meta name="theme-color" content="#080a0f">
 
   <!-- OpenGraph / Social Meta -->
@@ -73,7 +73,7 @@
       </h1>
 
       <p class="hero-subtitle">
-        Press <kbd>Ctrl+Shift+T</kbd> or <kbd>Ctrl+Space</kbd> anywhere in your active shell to trigger an ephemeral full-screen control center. Inspect vitals, switch directories, run project workflows, and traverse command history instantly.
+        Type <code>tman</code> in your terminal to open an ephemeral full-screen control center. Inspect vitals, switch directories, run project workflows, and traverse command history instantly.
       </p>
 
       <!-- Quick Install Box -->
@@ -204,7 +204,7 @@
                 </li>
                 <li class="hud-item" data-action="ports">
                   <span class="item-pointer"> </span>
-                  <span class="item-icon">◈</span>
+                  <span class="item-icon">◉</span>
                   <span class="item-title">Ports</span>
                   <span class="item-desc">Inspect listening ports &amp; kill processes</span>
                 </li>
@@ -287,7 +287,7 @@
             </svg>
           </div>
           <h3 class="feature-title">Zero-Daemon Architecture</h3>
-          <p class="feature-desc">No persistent background server running in the background. Pressing your hotkey spawns a sub-millisecond ephemeral layer that owns the terminal buffer and releases it cleanly.</p>
+          <p class="feature-desc">No persistent background server running in the background. Running <code>tman</code> opens an ephemeral layer that owns the terminal buffer and releases it cleanly.</p>
         </div>
 
         <!-- Feature 2 -->
@@ -355,8 +355,8 @@
   <section class="keybindings-section" id="keybindings">
     <div class="container">
       <div class="section-header">
-        <h2 class="section-title">Ergonomic Keyboard Shortcuts</h2>
-        <p class="section-desc">Designed for pure keyboard navigation with familiar Vim keys and standard shell shortcuts.</p>
+        <h2 class="section-title">Keyboard Controls</h2>
+        <p class="section-desc">Navigate the HUD with familiar Vim keys and standard terminal controls.</p>
       </div>
 
       <div class="table-card">
@@ -369,11 +369,6 @@
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <td><kbd>Ctrl+Shift+T</kbd> / <kbd>Ctrl+Space</kbd></td>
-              <td>Shell</td>
-              <td>Toggle HUD overlay (<kbd>Ctrl+Space</kbd> is ideal on Linux)</td>
-            </tr>
             <tr>
               <td><kbd>↑</kbd> <kbd>↓</kbd> or <kbd>j</kbd> <kbd>k</kbd></td>
               <td>Navigation</td>
@@ -466,7 +461,7 @@
             <pre><code>curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash</code></pre>
             <button class="code-copy-btn" data-clipboard="curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash" aria-label="Copy command">Copy</button>
           </div>
-          <p class="tab-note mt-2">Then reload your shell: <code>source ~/.zshrc</code> &nbsp;·&nbsp; Press <kbd>Ctrl+Shift+T</kbd> to open tman.</p>
+          <p class="tab-note mt-2">Then reload your shell: <code>source ~/.zshrc</code> &nbsp;·&nbsp; Type <code>tman</code> to open it.</p>
         </div>
 
         <!-- Linux -->
@@ -476,7 +471,7 @@
             <pre><code>curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash</code></pre>
             <button class="code-copy-btn" data-clipboard="curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash" aria-label="Copy command">Copy</button>
           </div>
-          <p class="tab-note mt-2">Then reload your shell: <code>source ~/.bashrc</code> &nbsp;·&nbsp; Use <kbd>Ctrl+Space</kbd> on Linux (many terminals intercept <kbd>Ctrl+Shift+T</kbd>).</p>
+          <p class="tab-note mt-2">Then reload your shell: <code>source ~/.bashrc</code> &nbsp;·&nbsp; Type <code>tman</code> to open it.</p>
         </div>
       </div>
     </div>

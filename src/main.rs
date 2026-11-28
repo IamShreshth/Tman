@@ -22,7 +22,7 @@ fn main() {
         Some("-V") | Some("--version") | Some("version") => {
             println!("tman {}", env!("CARGO_PKG_VERSION"));
         }
-        Some("init") => match a.get(1).and_then(|s| init::script(s, &config::Config::load())) {
+        Some("init") => match a.get(1).and_then(|s| init::script(s)) {
             Some(t) => print!("{t}"),
             None => { eprintln!("usage: tman init <zsh|bash|fish>"); exit(2) }
         },

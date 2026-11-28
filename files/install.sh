@@ -209,7 +209,7 @@ if [[ -n "$RC_FILE" ]]; then
 
     # Check if shell integration is already installed
     if ! grep -q 'tman init' "$RC_FILE" 2>/dev/null; then
-        printf '\n# tman interactive HUD integration\nif command -v tman >/dev/null 2>&1; then\n  eval "$(tman init %s)"\nfi\n' "$SHELL_KIND" >> "$RC_FILE"
+        printf '\n# tman shell integration\nif command -v tman >/dev/null 2>&1; then\n  eval "$(tman init %s)"\nfi\n' "$SHELL_KIND" >> "$RC_FILE"
         success "Added shell integration to ${BOLD}${RC_FILE}${RESET}"
     else
         success "Shell integration already present in ${BOLD}${RC_FILE}${RESET}"
@@ -226,7 +226,6 @@ else
 fi
 
 echo "Usage:"
-echo "  - Press Ctrl+Shift+T (or Ctrl+Space) anywhere in your shell to toggle the HUD."
-echo "  - Run 'tman' directly from any folder."
+echo "  - Type 'tman' in your terminal to open the HUD."
 echo "  - Run 'tman --help' to view available options."
 printf "\n"

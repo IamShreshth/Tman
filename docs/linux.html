@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Linux Guide &amp; Distro Setup — tman</title>
-  <meta name="description" content="Comprehensive Linux guide for tman: installation instructions for Fedora, Arch Linux, Ubuntu, Debian, Alpine, terminal keybinding setup, clipboard configuration, and kernel telemetry.">
+  <meta name="description" content="Comprehensive Linux guide for tman: installation instructions for Fedora, Arch Linux, Ubuntu, Debian, Alpine, shell integration, clipboard configuration, and kernel telemetry.">
   <meta name="theme-color" content="#080a0f">
 
   <!-- OpenGraph / Social Meta -->
@@ -229,73 +229,19 @@
                   <pre><code>curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash</code></pre>
                   <button class="code-copy-btn" data-clipboard="curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash">Copy</button>
                 </div>
-                <p class="tab-note mt-1">The installer detects your architecture (<code>x86_64</code> or <code>aarch64</code>), detects your libc (<code>glibc</code> vs <code>musl</code>), and binds to either <code>~/.bashrc</code> or <code>~/.zshrc</code>.</p>
+                <p class="tab-note mt-1">The installer detects your architecture (<code>x86_64</code> or <code>aarch64</code>), detects your libc (<code>glibc</code> vs <code>musl</code>), and adds shell integration to <code>~/.bashrc</code> or <code>~/.zshrc</code>.</p>
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Section 2: Linux Keybinding Notes -->
-      <section class="doc-section" id="keybindings">
-        <h2 class="doc-heading">2. Linux Keyboard Shortcuts &amp; Terminal Emulators</h2>
-        
-        <div class="alert-box alert-info">
-          <div class="alert-title">
-            <span class="alert-icon">💡</span>
-            <span>Why <kbd>Ctrl+Space</kbd> is the recommended Linux shortcut</span>
-          </div>
-          <p class="alert-desc">
-            Many Linux terminal emulators (<strong>GNOME Terminal</strong>, <strong>KDE Konsole</strong>, <strong>Tilix</strong>, and <strong>XFCE Terminal</strong>) have hardcoded application-level shortcuts where <kbd>Ctrl+Shift+T</kbd> opens a "New Tab" before key events can reach your shell prompt.
-          </p>
-          <p class="alert-desc mt-1">
-            To solve this without forcing you to reconfigure your terminal emulator, <code>tman init</code> configures <strong>both <kbd>Ctrl+Space</kbd> (<kbd>\C-@</kbd>) and <kbd>Ctrl+Shift+T</kbd></strong> by default on Linux.
-          </p>
-        </div>
-
-        <div class="table-card mt-2">
-          <table class="key-table">
-            <thead>
-              <tr>
-                <th>Terminal Emulator</th>
-                <th>Recommended Hotkey</th>
-                <th>CSI u Protocol Support</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <td><strong>Alacritty</strong></td>
-                <td><kbd>Ctrl+Space</kbd> or <kbd>Ctrl+Shift+T</kbd></td>
-                <td>Supported via config</td>
-              </tr>
-              <tr>
-                <td><strong>Kitty</strong></td>
-                <td><kbd>Ctrl+Space</kbd> or <kbd>Ctrl+Shift+T</kbd></td>
-                <td>Native Kitty Keyboard Protocol</td>
-              </tr>
-              <tr>
-                <td><strong>WezTerm</strong></td>
-                <td><kbd>Ctrl+Space</kbd> or <kbd>Ctrl+Shift+T</kbd></td>
-                <td>Native CSI u Protocol</td>
-              </tr>
-              <tr>
-                <td><strong>Foot (Wayland)</strong></td>
-                <td><kbd>Ctrl+Space</kbd> or <kbd>Ctrl+Shift+T</kbd></td>
-                <td>Native CSI u Protocol</td>
-              </tr>
-              <tr>
-                <td><strong>GNOME Terminal / Ptyxis</strong></td>
-                <td><kbd>Ctrl+Space</kbd></td>
-                <td><kbd>Ctrl+Shift+T</kbd> intercepted for New Tab</td>
-              </tr>
-              <tr>
-                <td><strong>Konsole (KDE)</strong></td>
-                <td><kbd>Ctrl+Space</kbd></td>
-                <td><kbd>Ctrl+Shift+T</kbd> intercepted for New Tab</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
+      <!-- Section 2: Launching tman -->
+      <section class="doc-section" id="launch">
+        <h2 class="doc-heading">2. Launching tman</h2>
+        <p class="doc-text">
+          After installation, type <code>tman</code> in your terminal to open the HUD.
+        </p>
       </section>
 
       <!-- Section 3: System Telemetry Mappings -->
