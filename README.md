@@ -9,6 +9,7 @@
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](https://github.com/IamShreshth/Tman)
 [![Shell](https://img.shields.io/badge/shell-zsh%20%7C%20bash%20%7C%20fish-green.svg)](https://github.com/IamShreshth/Tman)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero_runtime-brightgreen.svg)](docs/requirements.txt)
+[![Repository views](https://visitor-badge.laobi.icu/badge?page_id=IamShreshth.Tman&left_text=Views)](https://github.com/IamShreshth/Tman/graphs/traffic)
 
 <br/>
 
