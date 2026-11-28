@@ -149,9 +149,9 @@ document.addEventListener('DOMContentLoaded', () => {
       panel: 'PREVIEW  ACTIVE PORTS',
       title: '━━━ LISTENING TCP PORTS (LSOF / SS) ━━',
       items: [
-        '◈ :3000   node          PID 41230',
-        '◈ :5432   postgres      PID 1892',
-        '◈ :8080   cargo-watch   PID 50211'
+        '◉ :3000   node          PID 41230',
+        '◉ :5432   postgres      PID 1892',
+        '◉ :8080   cargo-watch   PID 50211'
       ]
     },
     theme: {

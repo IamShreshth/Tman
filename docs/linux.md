@@ -14,7 +14,7 @@ curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install
 The installer:
 - Auto-detects your architecture (`x86_64` or `aarch64`) and libc (glibc or musl for Alpine).
 - Places the standalone binary in `~/.local/bin/tman` (or `~/.cargo/bin`).
-- Adds the appropriate shell hook to your `~/.bashrc` or `~/.zshrc`.
+- Adds shell integration to your `~/.bashrc` or `~/.zshrc`.
 
 ### Via Cargo
 ```bash
@@ -35,15 +35,9 @@ Then append the shell hook:
 
 ---
 
-## 2. Launching & Keyboard Shortcuts
+## 2. Launching tman
 
-By default, `tman init` configures **both** `Ctrl+Shift+T` and `Ctrl+Space`:
-
-| Key | Notes |
-| :--- | :--- |
-| **`Ctrl+Space`** | **Recommended on Linux**: Terminal emulators (e.g., GNOME Terminal, Tilix, XFCE Terminal) reserve `Ctrl+Shift+T` for "Open New Tab". `Ctrl+Space` bypasses this conflict cleanly. |
-| **`Ctrl+Shift+T`** | Works out of the box in terminals with CSI u support (Kitty, Foot, WezTerm, Alacritty) or if "New Tab" is remapped. |
-| **`tman`** | Run `tman` directly in your shell anytime. |
+After installation, type `tman` in your terminal to open the HUD.
 
 ---
 

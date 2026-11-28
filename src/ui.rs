@@ -15,6 +15,7 @@ use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use unicode_width::UnicodeWidthStr;
 
 /// Restores the terminal on every exit path: normal return, `?` error, panic unwind.
 struct TermGuard;
@@ -135,7 +136,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block(title, DIM)), cols[1]);
     }
 
-    f.render_widget(Paragraph::new(footer(app, acc)), rows[2]);
+    f.render_widget(Paragraph::new(footer(app, acc, rows[2].width)), rows[2]);
     if let Some(ov) = &app.overlay { draw_overlay(f, ov, acc, area); }
 }
 
@@ -163,7 +164,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color) {
     } else { (inner, None) };
 
     let wide = list_area.width > 50;
-    let pad = if wide { app.filtered.iter().filter(|&&i| !app.items[i].desc.is_empty()).map(|&i| app.items[i].name.chars().count()).max().unwrap_or(0).min(28) } else { 0 };
+    let pad = if wide { app.filtered.iter().filter(|&&i| !app.items[i].desc.is_empty()).map(|&i| UnicodeWidthStr::width(app.items[i].name.as_str())).max().unwrap_or(0).min(28) } else { 0 };
     let items: Vec<ListItem> = app.filtered.iter().map(|&i| {
         let a = &app.items[i];
         let name_style = if a.is_dir { Style::default().fg(acc) } else if a.icon == "!" { Style::default().fg(Color::Rgb(240, 100, 100)) } else { Style::default() };
@@ -179,7 +180,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color) {
         }
         if wide && !a.desc.is_empty() {
             let short = a.desc.lines().next().unwrap_or("");
-            let gap = pad.saturating_sub(a.name.chars().count()) + 2;
+            let gap = pad.saturating_sub(UnicodeWidthStr::width(a.name.as_str())) + 2;
             sp.push(Span::styled(format!("{}{}", " ".repeat(gap), short), Style::default().fg(DIM)));
         }
         ListItem::new(Line::from(sp))
@@ -207,25 +208,152 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color) {
     }
 }
 
-fn footer(app: &App, acc: Color) -> Line<'static> {
-    let keys: &[(&str, &str)] = if app.overlay.is_some() { &[("Enter", "Confirm"), ("E", "Edit"), ("Esc", "Cancel")] } else {
-        match &app.mode {
-            Mode::Menu => &[("↑↓", "Move"), ("Enter", "Open"), ("b", "Bookmark dir"), ("Esc", "Close")],
-            Mode::Files => &[("↑↓", "Move"), ("→", "Enter dir"), ("←", "Parent"), ("Enter", "cd / open"), ("Q", "cd & quit"), ("b", "Bookmark"), ("Tab", "Actions"), ("/", "Search"), (".", "Hidden"), ("Esc", "Close")],
-            Mode::Bookmarks => &[("↑↓", "Move"), ("Enter", "Jump / cd"), ("d / x", "Delete pin"), ("←", "Back"), ("Esc", "Close")],
-            Mode::History => &[("type", "Search"), ("↑↓", "Move"), ("Enter", "Run"), ("Tab", "Edit first"), ("←", "Back"), ("Esc", "Close")],
-            Mode::Find => &[("type", "Search"), ("↑↓", "Move"), ("Enter", "cd / open"), ("Tab", "Actions"), ("←", "Back"), ("Esc", "Close")],
-            Mode::GitFiles => &[("↑↓", "Move"), ("Space", "Stage/Unstage"), ("Enter", "Actions"), ("/", "Search"), ("←", "Back"), ("Esc", "Close")],
-            Mode::Theme => &[("↑↓", "Move"), ("Enter", "Apply & Save"), ("←", "Back"), ("Esc", "Close")],
-            _ => &[("↑↓", "Move"), ("Enter", "Select"), ("Tab", "Edit first"), ("←", "Back"), ("/", "Search"), ("Esc", "Close")],
-        }
-    };
-    let mut sp = vec![Span::raw(" ")];
-    for (k, d) in keys {
-        sp.push(Span::styled(k.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)));
-        sp.push(Span::styled(format!(" {d}   "), Style::default().fg(DIM)));
+fn footer(app: &App, acc: Color, width: u16) -> Line<'static> {
+    let keys = footer_keys(&app.mode, app.searching, app.overlay.is_some());
+    if app.overlay.is_none() && !app.searching && app.mode == Mode::Files {
+        return file_footer(&keys, acc, width as usize);
     }
-    Line::from(sp)
+    fit_footer(&keys, acc, width as usize)
+}
+
+fn footer_keys(mode: &Mode, searching: bool, overlay: bool) -> Vec<(&'static str, &'static str)> {
+    if overlay {
+        return [("Enter", "Confirm"), ("E", "Edit"), ("Esc", "Cancel")].to_vec();
+    }
+    let mut keys = match mode {
+        Mode::Menu => &[("↑↓", "Move"), ("Enter", "Open"), ("b", "Bookmark dir"), ("Esc", "Close")][..],
+        Mode::Files => &[("b", "Bookmark"), (".", "Hidden"), ("Enter", "cd / open"), ("↑↓", "Move"), ("→", "Enter dir"), ("←", "Parent"), ("Q", "cd & quit"), ("Tab", "Actions"), ("/", "Search"), ("Esc", "Close")][..],
+        Mode::Bookmarks => &[("↑↓", "Move"), ("Enter", "Jump / cd"), ("d / x", "Delete pin"), ("←", "Back"), ("Esc", "Close")][..],
+        Mode::History => &[("type", "Search"), ("↑↓", "Move"), ("Enter", "Run"), ("Tab", "Edit first"), ("←", "Back"), ("Esc", "Close")][..],
+        Mode::Find => &[("type", "Search"), ("↑↓", "Move"), ("Enter", "cd / open"), ("Tab", "Actions"), ("←", "Back"), ("Esc", "Close")][..],
+        Mode::GitFiles => &[("↑↓", "Move"), ("Space", "Stage/Unstage"), ("Enter", "Actions"), ("/", "Search"), ("←", "Back"), ("Esc", "Close")][..],
+        Mode::Theme => &[("↑↓", "Move"), ("Enter", "Apply & Save"), ("←", "Back"), ("Esc", "Close")][..],
+        _ => &[("↑↓", "Move"), ("Enter", "Select"), ("Tab", "Edit first"), ("←", "Back"), ("/", "Search"), ("Esc", "Close")][..],
+    }.to_vec();
+    if !searching && !matches!(mode, Mode::Menu) {
+        keys.insert(0, ("m", "Menu"));
+    }
+    keys
+}
+
+fn file_footer(keys: &[(&str, &str)], acc: Color, width: usize) -> Line<'static> {
+    if footer_line(keys, acc, 3).width() > width {
+        fit_footer(
+            &[("m", "Menu"), ("b", "Bookmark"), (".", "Hidden"), ("Enter", "Open"), ("↑↓", "Move"), ("Esc", "Close")],
+            acc,
+            width,
+        )
+    } else {
+        fit_footer(keys, acc, width)
+    }
+}
+
+fn fit_footer(keys: &[(&str, &str)], acc: Color, width: usize) -> Line<'static> {
+    let compact: Vec<(&str, &str)> = keys.iter().map(|(key, desc)| {
+        let desc = match *desc {
+            "Bookmark dir" | "Bookmark" => "Pin",
+            "Stage/Unstage" => "Stage",
+            "Delete pin" => "Delete",
+            "Jump / cd" => "Jump",
+            "Apply & Save" => "Apply",
+            "cd & quit" => "cd/quit",
+            "cd / open" => "cd/open",
+            "Enter dir" => "Dir",
+            "Edit first" => "Edit",
+            "Actions" => "Act",
+            "Search" => "Find",
+            "Hidden" => "Dot",
+            other => other,
+        };
+        (*key, desc)
+    }).collect();
+    for gap in (0..=3).rev() {
+        let line = footer_line(keys, acc, gap);
+        if line.width() <= width {
+            return line;
+        }
+    }
+    for gap in (0..=1).rev() {
+        let line = footer_line(&compact, acc, gap);
+        if line.width() <= width {
+            return line;
+        }
+    }
+    let key_only: Vec<(&str, &str)> = keys.iter().enumerate().map(|(i, (key, _))| {
+        (*key, if i == keys.len() - 1 && *key == "Esc" { "Close" } else { "" })
+    }).collect();
+    for gap in (0..=1).rev() {
+        let line = footer_line(&key_only, acc, gap);
+        if line.width() <= width {
+            return line;
+        }
+    }
+    footer_line(&key_only, acc, 0)
+}
+
+fn footer_line(keys: &[(&str, &str)], acc: Color, gap: usize) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    for (index, (key, desc)) in keys.iter().enumerate() {
+        spans.push(Span::styled(key.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)));
+        if !desc.is_empty() {
+            spans.push(Span::styled(format!(" {desc}"), Style::default().fg(DIM)));
+        }
+        if index + 1 < keys.len() {
+            spans.push(Span::raw(" ".repeat(gap)));
+        }
+    }
+    Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footer_compacts_spacing_and_labels_to_fit() {
+        let keys = [
+            ("↑↓", "Move"), ("→", "Enter dir"), ("←", "Parent"), ("Enter", "cd / open"),
+            ("Q", "cd & quit"), ("b", "Bookmark"), ("Tab", "Actions"), ("/", "Search"),
+            (".", "Hidden"), ("Esc", "Close"),
+        ];
+        let fitted = fit_footer(&keys, Color::White, 80);
+        assert!(fitted.width() <= 80);
+        let text = fitted.to_string();
+        assert!(text.contains("↑↓"));
+        assert!(text.contains("cd/open"));
+        assert!(text.contains("Pin"));
+        assert!(text.contains("Esc"));
+        assert!(text.contains("Close"));
+    }
+
+    #[test]
+    fn footer_keeps_close_visible_on_narrow_terminal() {
+        let keys = [("↑↓", "Move"), ("Enter", "Open"), ("b", "Bookmark dir"), ("Esc", "Close")];
+        let fitted = fit_footer(&keys, Color::White, 40);
+        assert!(fitted.width() <= 40);
+        assert!(fitted.to_string().contains("Esc"));
+        assert!(fitted.to_string().contains("Close"));
+    }
+
+    #[test]
+    fn narrow_file_footer_prioritizes_menu_bookmark_hidden_enter_then_movement() {
+        let keys = footer_keys(&Mode::Files, false, false);
+        let footer = file_footer(&keys, Color::White, 80).to_string();
+        let order = ["m", "b", ".", "Enter", "↑↓", "Esc"];
+        let positions: Vec<usize> = order.iter().map(|key| footer.find(key).unwrap()).collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(footer.contains("Menu"));
+        assert!(footer.contains("Bookmark") || footer.contains("Pin"));
+        assert!(footer.contains("Hidden") || footer.contains("Dot"));
+        assert!(footer.contains("Close"));
+    }
+
+    #[test]
+    fn submenu_footer_shows_menu_shortcut_unless_searching_or_overlaid() {
+        assert_eq!(footer_keys(&Mode::Files, false, false)[0], ("m", "Menu"));
+        assert_ne!(footer_keys(&Mode::Files, true, false)[0], ("m", "Menu"));
+        assert_eq!(footer_keys(&Mode::Files, false, true)[0], ("Enter", "Confirm"));
+    }
 }
 
 fn draw_overlay(f: &mut Frame, ov: &Overlay, acc: Color, area: Rect) {

@@ -106,7 +106,7 @@ impl App {
                 act("Search", "Find files and folders below here", "⌕", Outcome::Goto(Mode::Find)),
                 act("Git", "Repository state and operations", "⎇", Outcome::Goto(Mode::Git)),
                 act("Run", "Commands discovered in this project", "▶", Outcome::Goto(Mode::Run)),
-                act("Ports", "Inspect listening ports & kill processes", "⚡", Outcome::Goto(Mode::Ports)),
+                act("Ports", "Inspect listening ports & kill processes", "◉", Outcome::Goto(Mode::Ports)),
                 act("Theme", "Choose an accent color theme", "#", Outcome::Goto(Mode::Theme)),
             ],
             Mode::Bookmarks => {
@@ -186,7 +186,7 @@ impl App {
             Mode::Ports => sys::listening_ports().into_iter().map(|p| {
                 let name = format!(":{:<6} {}", p.port, p.proc_name);
                 let desc = format!("PID {}", p.pid);
-                act(&name, &desc, "⚡", Outcome::Emit(Cmd::run(format!("kill -9 {}", p.pid))))
+                act(&name, &desc, "◉", Outcome::Emit(Cmd::run(format!("kill -9 {}", p.pid))))
             }).collect(),
             Mode::Actions(p) => {
                 let q = self.rel(&p);
