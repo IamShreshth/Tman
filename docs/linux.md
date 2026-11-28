@@ -37,7 +37,7 @@ Then append the shell hook:
 
 ## 2. Launching tman
 
-After installation, type `tman` in your terminal to open the HUD.
+After installation, just type `tman` in your terminal to start the HUD.
 
 ---
 
