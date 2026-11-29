@@ -93,7 +93,6 @@ impl App {
         a
     }
 
-    /// 0.0..=1.0 progress of the context-panel slide-in (always 1.0 when animations are off).
     pub fn anim(&self) -> f32 {
         if !self.cfg.ui.animations { return 1.0; }
         (self.entered.elapsed().as_secs_f32() / 0.18).min(1.0)

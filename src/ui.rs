@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::fs::{display_path, shell_quote};
 use crate::key::{encode_key, encode_paste, SessionMode, ToggleKey};
 use crate::shell::ShellPane;
-use crossterm::event::{self, Event, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
 use ratatui::backend::CrosstermBackend;
@@ -50,14 +50,15 @@ pub fn run() -> io::Result<Option<String>> {
     let toggle_key = ToggleKey::parse(&app.cfg.shell.toggle_key)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid shell.toggle_key: {error}")))?;
     let mut session_mode = SessionMode::Nav;
+    let mut hud_visible = true;
     let size = term.size()?;
-    let (shell_rows, shell_cols) = shell_size(size.width, size.height, app.cfg.ui.preview);
+    let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
     let mut shell = ShellPane::new(&app.cwd, shell_rows, shell_cols)?;
     loop {
         let size = term.size()?;
-        let (shell_rows, shell_cols) = shell_size(size.width, size.height, app.cfg.ui.preview);
+        let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
         shell.resize(shell_rows, shell_cols)?;
-        term.draw(|f| draw(f, &mut app, &shell, session_mode))?;
+        term.draw(|f| draw(f, &mut app, &shell, session_mode, hud_visible))?;
         if app.quit || stop.load(Ordering::Relaxed) { break; }
         let wait = if shell.is_exited() {
             Duration::from_millis(250)
@@ -71,6 +72,19 @@ pub fn run() -> io::Result<Option<String>> {
                     session_mode = match session_mode {
                         SessionMode::Nav => SessionMode::Shell,
                         SessionMode::Shell => SessionMode::Nav,
+                    };
+                }
+                Event::Key(k) if k.kind == KeyEventKind::Press
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && k.code == KeyCode::Char('h')
+                    && app.overlay.is_none()
+                    && (!hud_visible || (session_mode == SessionMode::Nav && !app.searching)) =>
+                {
+                    hud_visible = !hud_visible;
+                    session_mode = if hud_visible {
+                        SessionMode::Nav
+                    } else {
+                        SessionMode::Shell
                     };
                 }
                 Event::Key(k) if session_mode == SessionMode::Shell
@@ -92,7 +106,7 @@ pub fn run() -> io::Result<Option<String>> {
                     shell.write_input(&bytes)?;
                 }
                 Event::Resize(width, height) => {
-                    let (rows, cols) = shell_size(width, height, app.cfg.ui.preview);
+                    let (rows, cols) = shell_size(width, height, hud_visible);
                     shell.resize(rows, cols)?;
                 }
                 _ => {}
@@ -259,7 +273,13 @@ fn block<'a>(title: String, c: Color) -> Block<'a> {
         .border_style(Style::default().fg(c)).title(Span::styled(format!(" {title} "), Style::default().fg(c).add_modifier(Modifier::BOLD)))
 }
 
-pub fn draw(f: &mut Frame, app: &mut App, shell: &ShellPane, session_mode: SessionMode) {
+pub fn draw(
+    f: &mut Frame,
+    app: &mut App,
+    shell: &ShellPane,
+    session_mode: SessionMode,
+    hud_visible: bool,
+) {
     let area = f.size();
     let acc = accent(app);
     if area.width < 40 || area.height < 10 {
@@ -287,45 +307,105 @@ pub fn draw(f: &mut Frame, app: &mut App, shell: &ShellPane, session_mode: Sessi
         rows[0],
     );
 
-    // body: list + sliding context panel
-    let eased = { let t = app.anim(); 1.0 - (1.0 - t).powi(3) };
-    let right_pct = if app.cfg.ui.preview && area.width >= 70 { (eased * 45.0) as u16 } else { 0 };
-    let cols = Layout::default().direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(100 - right_pct), Constraint::Percentage(right_pct)]).split(rows[1]);
-    draw_list(f, app, cols[0], acc);
-    if right_pct > 8 {
-        if cols[1].height >= 12 {
-            let panes = Layout::default().direction(Direction::Vertical)
-                .constraints([Constraint::Percentage(60), Constraint::Percentage(40)]).split(cols[1]);
-            let title = if app.mode == Mode::Menu {
-                "MISSION CONTROL".to_string()
-            } else {
-                format!("PREVIEW  {}", app.preview.title.chars().take(40).collect::<String>())
-            };
-            let lines: Vec<Line> = app.preview.lines.iter().map(|l| style_preview_line(l, acc)).collect();
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block(title, DIM)), panes[0]);
-            draw_shell(f, shell, panes[1], acc);
-        } else {
-            let title = if app.mode == Mode::Menu {
-                "MISSION CONTROL".to_string()
-            } else {
-                format!("PREVIEW  {}", app.preview.title.chars().take(40).collect::<String>())
-            };
-            let lines: Vec<Line> = app.preview.lines.iter().map(|l| style_preview_line(l, acc)).collect();
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block(title, DIM)), cols[1]);
-        }
+    let (shell_area, hud_area) = main_areas(rows[1], hud_visible);
+    draw_shell(
+        f,
+        shell,
+        shell_area,
+        acc,
+        !hud_visible || session_mode == SessionMode::Shell,
+    );
+    if let Some(hud_area) = hud_area {
+        draw_hud(f, app, hud_area, acc, session_mode == SessionMode::Nav);
     }
 
-    f.render_widget(Paragraph::new(footer(app, acc, rows[2].width)), rows[2]);
+    f.render_widget(
+        Paragraph::new(footer(
+            app,
+            acc,
+            rows[2].width,
+            session_mode,
+            hud_visible,
+        )),
+        rows[2],
+    );
     if let Some(ov) = &app.overlay { draw_overlay(f, ov, acc, area); }
 }
 
-fn draw_shell(f: &mut Frame, shell: &ShellPane, area: Rect, accent: Color) {
-    let title = shell.exit_code().map_or_else(
-        || "SHELL".to_string(),
-        |code| format!("SHELL EXITED ({code})"),
+fn main_areas(body: Rect, hud_visible: bool) -> (Rect, Option<Rect>) {
+    if !hud_visible {
+        return (body, None);
+    }
+    if body.width >= 100 {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(66), Constraint::Percentage(34)])
+            .split(body);
+        (panes[0], Some(panes[1]))
+    } else {
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+            .split(body);
+        (panes[0], Some(panes[1]))
+    }
+}
+
+fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, accent: Color, focused: bool) {
+    let border = if focused { accent } else { DIM };
+    let title = if focused { "HUD · FOCUS" } else { "HUD" };
+    let panel = block(title.into(), border);
+    let inner = panel.inner(area);
+    f.render_widget(panel, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let preview_percent = (app.anim() * 38.0) as u16;
+    if app.cfg.ui.preview && inner.height >= 10 && preview_percent > 0 {
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(100 - preview_percent),
+                Constraint::Percentage(preview_percent),
+            ])
+            .split(inner);
+        draw_list(f, app, panes[0], accent, focused);
+        draw_preview(f, app, panes[1], accent);
+    } else if app.cfg.ui.preview && inner.width >= 70 && inner.height >= 5 {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(inner);
+        draw_list(f, app, panes[0], accent, focused);
+        draw_preview(f, app, panes[1], accent);
+    } else {
+        draw_list(f, app, inner, accent, focused);
+    }
+}
+
+fn draw_preview(f: &mut Frame, app: &App, area: Rect, accent: Color) {
+    let title = if app.mode == Mode::Menu {
+        "MISSION CONTROL".to_string()
+    } else {
+        format!("PREVIEW  {}", app.preview.title.chars().take(40).collect::<String>())
+    };
+    let lines: Vec<Line> = app.preview.lines.iter().map(|l| style_preview_line(l, accent)).collect();
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block(title, DIM)),
+        area,
     );
-    let panel = block(title, accent);
+}
+
+fn draw_shell(f: &mut Frame, shell: &ShellPane, area: Rect, accent: Color, focused: bool) {
+    let title = match shell.exit_code() {
+        Some(code) => format!("SHELL EXITED ({code})"),
+        None if focused => "SHELL · FOCUS".to_string(),
+        None => "SHELL".to_string(),
+    };
+    let panel = block(title, if focused { accent } else { DIM });
     let inner = panel.inner(area);
     f.render_widget(panel, area);
     let cursor = shell.with_screen(|screen| {
@@ -371,25 +451,15 @@ fn vt_color(color: vt100::Color) -> Color {
     }
 }
 
-fn shell_size(width: u16, height: u16, preview: bool) -> (u16, u16) {
+fn shell_size(width: u16, height: u16, hud_visible: bool) -> (u16, u16) {
     let area = Rect::new(0, 0, width, height);
     if width < 40 || height < 10 {
         return (height.max(1), width.max(1));
     }
     let rows = Layout::default().direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(3), Constraint::Length(1)]).split(area);
-    let right_pct = if preview && width >= 70 { 45 } else { 0 };
-    if right_pct == 0 {
-        return (height.saturating_sub(4).max(1), width.max(1));
-    }
-    let cols = Layout::default().direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(100 - right_pct), Constraint::Percentage(right_pct)]).split(rows[1]);
-    if cols[1].height < 12 {
-        return (height.saturating_sub(4).max(1), width.max(1));
-    }
-    let panes = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)]).split(cols[1]);
-    let inner = block("SHELL".into(), Color::Reset).inner(panes[1]);
+    let (shell_area, _) = main_areas(rows[1], hud_visible);
+    let inner = block("SHELL".into(), Color::Reset).inner(shell_area);
     (inner.height.max(1), inner.width.max(1))
 }
 
@@ -406,9 +476,9 @@ fn style_preview_line(l: &str, acc: Color) -> Line<'static> {
     Line::styled(l.to_string(), s)
 }
 
-fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color) {
+fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color, focused: bool) {
     let title = match &app.mode { Mode::Menu => "ACTIONS".to_string(), m => m.title().to_string() };
-    let b = block(title, acc);
+    let b = block(title, if focused { acc } else { DIM });
     let inner = b.inner(area);
     f.render_widget(b, area);
     let (list_area, input_area) = if app.searching {
@@ -461,7 +531,41 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color) {
     }
 }
 
-fn footer(app: &App, acc: Color, width: u16) -> Line<'static> {
+fn footer(
+    app: &App,
+    acc: Color,
+    width: u16,
+    session_mode: SessionMode,
+    hud_visible: bool,
+) -> Line<'static> {
+    let toggle_key = app.cfg.shell.toggle_key.as_str();
+    if !hud_visible {
+        return Line::from(vec![
+            Span::raw(" "),
+            Span::styled(toggle_key.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)),
+            Span::styled(" focus · h show HUD", Style::default().fg(DIM)),
+        ]);
+    }
+    if session_mode == SessionMode::Shell {
+        return Line::from(vec![
+            Span::raw(" "),
+            Span::styled(toggle_key.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)),
+            Span::styled(" focus HUD · keys go to shell", Style::default().fg(DIM)),
+        ]);
+    }
+
+    let extra_hint = if app.overlay.is_none() && !app.searching {
+        format!("  {toggle_key} Shell · h Hide HUD")
+    } else {
+        format!("  {toggle_key} Shell")
+    };
+    let available_width = width.saturating_sub(UnicodeWidthStr::width(extra_hint.as_str()) as u16);
+    let mut line = hud_footer(app, acc, available_width);
+    line.spans.push(Span::styled(extra_hint, Style::default().fg(DIM)));
+    line
+}
+
+fn hud_footer(app: &App, acc: Color, width: u16) -> Line<'static> {
     let keys = footer_keys(&app.mode, app.searching, app.overlay.is_some());
     if app.overlay.is_none() && !app.searching && app.mode == Mode::Files {
         return file_footer(&keys, acc, width as usize);
@@ -561,6 +665,36 @@ fn footer_line(keys: &[(&str, &str)], acc: Color, gap: usize) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_gets_the_primary_area_and_expands_when_hud_is_hidden() {
+        let wide = Rect::new(0, 0, 120, 40);
+        let (wide_shell, wide_hud) = main_areas(wide, true);
+        let wide_hud = wide_hud.unwrap();
+        assert!(wide_shell.width > wide_hud.width);
+
+        let narrow = Rect::new(0, 0, 80, 40);
+        let (narrow_shell, narrow_hud) = main_areas(narrow, true);
+        let narrow_hud = narrow_hud.unwrap();
+        assert_eq!(narrow_shell.width, narrow_hud.width);
+        assert!(narrow_shell.height > narrow_hud.height);
+
+        assert_eq!(main_areas(wide, false), (wide, None));
+    }
+
+    #[test]
+    fn footer_reports_the_active_focus_and_hud_visibility_keys() {
+        let app = App::new(Config::default(), std::env::current_dir().unwrap());
+        assert!(footer(&app, Color::White, 100, SessionMode::Nav, true)
+            .to_string()
+            .contains("h Hide HUD"));
+        assert!(footer(&app, Color::White, 100, SessionMode::Shell, true)
+            .to_string()
+            .contains("keys go to shell"));
+        assert!(footer(&app, Color::White, 100, SessionMode::Shell, false)
+            .to_string()
+            .contains("h show HUD"));
+    }
 
     #[test]
     fn run_child_returns_the_shell_exit_code() {
