@@ -1,0 +1,211 @@
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SessionMode {
+    Nav,
+    Shell,
+}
+
+#[derive(Clone, Debug)]
+pub struct ToggleKey {
+    code: KeyCode,
+    modifiers: KeyModifiers,
+}
+
+impl ToggleKey {
+    pub fn parse(spec: &str) -> Result<Self, String> {
+        let normalized = spec.trim().to_ascii_lowercase();
+        let parts: Vec<_> = normalized.split('+').collect();
+        let (key, modifiers) = parts
+            .split_last()
+            .ok_or_else(|| "key is empty".to_string())?;
+        let mut flags = KeyModifiers::NONE;
+        for modifier in modifiers {
+            let flag = match *modifier {
+                "ctrl" | "control" => KeyModifiers::CONTROL,
+                "alt" | "option" => KeyModifiers::ALT,
+                other => return Err(format!("unsupported modifier '{other}'")),
+            };
+            if flags.contains(flag) {
+                return Err(format!("duplicate modifier '{modifier}'"));
+            }
+            flags |= flag;
+        }
+        let code = match *key {
+            "space" => KeyCode::Char(' '),
+            "backslash" if flags.contains(KeyModifiers::CONTROL) => KeyCode::Char('4'),
+            "backslash" => KeyCode::Char('\\'),
+            "escape" | "esc" => KeyCode::Esc,
+            "enter" | "return" => KeyCode::Enter,
+            "tab" => KeyCode::Tab,
+            key if key.len() == 1 => KeyCode::Char(key.chars().next().unwrap()),
+            key if key.starts_with('f') => {
+                let number = key[1..]
+                    .parse::<u8>()
+                    .map_err(|_| format!("invalid function key '{key}'"))?;
+                match number {
+                    1..=12 => KeyCode::F(number),
+                    _ => return Err(format!("unsupported function key '{key}'")),
+                }
+            }
+            other => return Err(format!("unsupported key '{other}'")),
+        };
+        Ok(Self {
+            code,
+            modifiers: flags,
+        })
+    }
+
+    pub fn matches(&self, event: KeyEvent) -> bool {
+        event.code == self.code && event.modifiers == self.modifiers
+    }
+}
+
+pub fn encode_key(event: KeyEvent, application_cursor: bool) -> Vec<u8> {
+    let control = event.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = event.modifiers.contains(KeyModifiers::ALT);
+    let mut bytes = match event.code {
+        KeyCode::Char(character) => {
+            if control {
+                control_character(character).into_iter().collect()
+            } else {
+                let mut encoded = [0; 4];
+                character.encode_utf8(&mut encoded).as_bytes().to_vec()
+            }
+        }
+        KeyCode::Enter => b"\r".to_vec(),
+        KeyCode::Backspace => vec![0x7f],
+        KeyCode::Tab => b"\t".to_vec(),
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Esc => vec![0x1b],
+        KeyCode::Up => arrow(b'A', application_cursor),
+        KeyCode::Down => arrow(b'B', application_cursor),
+        KeyCode::Right => arrow(b'C', application_cursor),
+        KeyCode::Left => arrow(b'D', application_cursor),
+        KeyCode::Home => b"\x1b[H".to_vec(),
+        KeyCode::End => b"\x1b[F".to_vec(),
+        KeyCode::PageUp => b"\x1b[5~".to_vec(),
+        KeyCode::PageDown => b"\x1b[6~".to_vec(),
+        KeyCode::Delete => b"\x1b[3~".to_vec(),
+        KeyCode::Insert => b"\x1b[2~".to_vec(),
+        KeyCode::F(number @ 1..=4) => vec![0x1b, b'O', b'P' + number - 1],
+        KeyCode::F(number @ 5..=12) => {
+            let code = match number {
+                5 => 15,
+                6 => 17,
+                7 => 18,
+                8 => 19,
+                9 => 20,
+                10 => 21,
+                11 => 23,
+                12 => 24,
+                _ => unreachable!(),
+            };
+            format!("\x1b[{code}~").into_bytes()
+        }
+        _ => Vec::new(),
+    };
+    if alt && !bytes.is_empty() {
+        bytes.insert(0, 0x1b);
+    }
+    bytes
+}
+
+pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
+    if bracketed {
+        let mut bytes = b"\x1b[200~".to_vec();
+        bytes.extend_from_slice(text.as_bytes());
+        bytes.extend_from_slice(b"\x1b[201~");
+        bytes
+    } else {
+        text.as_bytes().to_vec()
+    }
+}
+
+fn arrow(final_byte: u8, application_cursor: bool) -> Vec<u8> {
+    if application_cursor {
+        vec![0x1b, b'O', final_byte]
+    } else {
+        vec![0x1b, b'[', final_byte]
+    }
+}
+
+fn control_character(character: char) -> Option<u8> {
+    let character = character.to_ascii_lowercase();
+    if character.is_ascii_lowercase() {
+        Some((character as u8) & 0x1f)
+    } else {
+        match character {
+            ' ' | '@' => Some(0x00),
+            '[' => Some(0x1b),
+            '4' => Some(0x1c),
+            '5' => Some(0x1d),
+            '6' => Some(0x1e),
+            '7' => Some(0x1f),
+            '\\' => Some(0x1c),
+            ']' => Some(0x1d),
+            '^' => Some(0x1e),
+            '_' => Some(0x1f),
+            '?' => Some(0x7f),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
+    #[test]
+    fn parses_and_matches_default_toggle_key() {
+        let toggle = ToggleKey::parse("ctrl+backslash").unwrap();
+        // Crossterm represents the Ctrl+\\ byte (0x1c) as Ctrl+4.
+        assert!(toggle.matches(key(KeyCode::Char('4'), KeyModifiers::CONTROL)));
+        assert!(!toggle.matches(key(KeyCode::Char('\\'), KeyModifiers::NONE)));
+
+        let custom = ToggleKey::parse("alt+space").unwrap();
+        assert!(custom.matches(key(KeyCode::Char(' '), KeyModifiers::ALT)));
+    }
+
+    #[test]
+    fn encodes_control_alt_unicode_and_application_cursor_keys() {
+        assert_eq!(
+            encode_key(key(KeyCode::Char('c'), KeyModifiers::CONTROL), false),
+            b"\x03"
+        );
+        assert_eq!(
+            encode_key(key(KeyCode::Char('4'), KeyModifiers::CONTROL), false),
+            b"\x1c"
+        );
+        assert_eq!(
+            encode_key(key(KeyCode::Char('x'), KeyModifiers::ALT), false),
+            b"\x1bx"
+        );
+        assert_eq!(
+            encode_key(key(KeyCode::Char('é'), KeyModifiers::NONE), false),
+            "é".as_bytes()
+        );
+        assert_eq!(
+            encode_key(key(KeyCode::Up, KeyModifiers::NONE), false),
+            b"\x1b[A"
+        );
+        assert_eq!(
+            encode_key(key(KeyCode::Up, KeyModifiers::NONE), true),
+            b"\x1bOA"
+        );
+        assert_eq!(
+            encode_key(key(KeyCode::F(12), KeyModifiers::NONE), false),
+            b"\x1b[24~"
+        );
+    }
+
+    #[test]
+    fn wraps_paste_only_when_bracketed_mode_is_active() {
+        assert_eq!(encode_paste("paste", false), b"paste");
+        assert_eq!(encode_paste("paste", true), b"\x1b[200~paste\x1b[201~");
+    }
+}

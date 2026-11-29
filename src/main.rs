@@ -5,6 +5,7 @@ mod fuzzy;
 mod git;
 mod history;
 mod init;
+mod key;
 mod run;
 mod safety;
 mod shell;

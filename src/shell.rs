@@ -16,7 +16,6 @@ pub struct ShellPane {
     parser: Arc<Mutex<vt100::Parser>>,
     reader_events: mpsc::Receiver<ReaderEvent>,
     master: Box<dyn MasterPty + Send>,
-    #[allow(dead_code)]
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     _reader_thread: JoinHandle<()>,
@@ -148,10 +147,17 @@ impl ShellPane {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn write_input(&mut self, bytes: &[u8]) -> io::Result<()> {
         self.writer.write_all(bytes)?;
         self.writer.flush()
+    }
+
+    pub fn application_cursor(&self) -> bool {
+        self.with_screen(vt100::Screen::application_cursor)
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.with_screen(vt100::Screen::bracketed_paste)
     }
 
     pub fn is_exited(&self) -> bool {

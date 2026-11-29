@@ -1,6 +1,7 @@
 use crate::app::{Action, App, Mode, Overlay};
 use crate::config::Config;
 use crate::fs::{display_path, shell_quote};
+use crate::key::{encode_key, encode_paste, SessionMode, ToggleKey};
 use crate::shell::ShellPane;
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
@@ -46,6 +47,9 @@ pub fn run() -> io::Result<Option<String>> {
     execute!(tty, EnterAlternateScreen, cursor::Hide)?;
     let mut term = Terminal::new(CrosstermBackend::new(tty.try_clone()?))?;
     let mut app = App::new(cfg, std::env::current_dir()?);
+    let toggle_key = ToggleKey::parse(&app.cfg.shell.toggle_key)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid shell.toggle_key: {error}")))?;
+    let mut session_mode = SessionMode::Nav;
     let size = term.size()?;
     let (shell_rows, shell_cols) = shell_size(size.width, size.height, app.cfg.ui.preview);
     let mut shell = ShellPane::new(&app.cwd, shell_rows, shell_cols)?;
@@ -53,7 +57,7 @@ pub fn run() -> io::Result<Option<String>> {
         let size = term.size()?;
         let (shell_rows, shell_cols) = shell_size(size.width, size.height, app.cfg.ui.preview);
         shell.resize(shell_rows, shell_cols)?;
-        term.draw(|f| draw(f, &mut app, &shell))?;
+        term.draw(|f| draw(f, &mut app, &shell, session_mode))?;
         if app.quit || stop.load(Ordering::Relaxed) { break; }
         let wait = if shell.is_exited() {
             Duration::from_millis(250)
@@ -61,13 +65,31 @@ pub fn run() -> io::Result<Option<String>> {
             Duration::from_millis(16)
         };
         shell.wait_for_output(wait)?;
-        if event::poll(Duration::ZERO)? {
+        if event::poll(Duration::from_millis(1))? {
             match event::read()? {
-                Event::Key(k) if k.kind == KeyEventKind::Press => {
+                Event::Key(k) if k.kind == KeyEventKind::Press && toggle_key.matches(k) => {
+                    session_mode = match session_mode {
+                        SessionMode::Nav => SessionMode::Shell,
+                        SessionMode::Shell => SessionMode::Nav,
+                    };
+                }
+                Event::Key(k) if session_mode == SessionMode::Shell
+                    && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    if !toggle_key.matches(k) {
+                        let bytes = encode_key(k, shell.application_cursor());
+                        shell.write_input(&bytes)?;
+                    }
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav && k.kind == KeyEventKind::Press => {
                     let action = app.on_key(k);
                     dispatch_action(&mut app, action, |cwd, command| {
                         suspend_run(cwd, command, &mut term, &mut tty)
                     })?;
+                }
+                Event::Paste(text) if session_mode == SessionMode::Shell => {
+                    let bytes = encode_paste(&text, shell.bracketed_paste());
+                    shell.write_input(&bytes)?;
                 }
                 Event::Resize(width, height) => {
                     let (rows, cols) = shell_size(width, height, app.cfg.ui.preview);
@@ -237,7 +259,7 @@ fn block<'a>(title: String, c: Color) -> Block<'a> {
         .border_style(Style::default().fg(c)).title(Span::styled(format!(" {title} "), Style::default().fg(c).add_modifier(Modifier::BOLD)))
 }
 
-pub fn draw(f: &mut Frame, app: &mut App, shell: &ShellPane) {
+pub fn draw(f: &mut Frame, app: &mut App, shell: &ShellPane, session_mode: SessionMode) {
     let area = f.size();
     let acc = accent(app);
     if area.width < 40 || area.height < 10 {
@@ -256,7 +278,14 @@ pub fn draw(f: &mut Frame, app: &mut App, shell: &ShellPane) {
         }
         h.push(Span::styled(format!("  +{} ~{} ?{}", g.staged, g.modified, g.untracked), Style::default().fg(DIM)));
     }
-    f.render_widget(Paragraph::new(Line::from(h)).block(block("tman".into(), acc)), rows[0]);
+    let mode_label = match session_mode {
+        SessionMode::Nav => "NAV",
+        SessionMode::Shell => "SHELL",
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(h)).block(block(format!("tman · {mode_label}"), acc)),
+        rows[0],
+    );
 
     // body: list + sliding context panel
     let eased = { let t = app.anim(); 1.0 - (1.0 - t).powi(3) };

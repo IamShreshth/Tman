@@ -11,6 +11,7 @@ accent = "cyan"       # cyan | blue | green | magenta | yellow | red | orange | 
 
 [shell]
 editor = ""           # empty = $VISUAL / $EDITOR / vi
+toggle_key = "ctrl+backslash" # switch between navigation and the embedded shell
 
 [safety]
 confirm_destructive = true
@@ -19,9 +20,9 @@ confirm_destructive = true
 #[derive(Deserialize, Clone)]
 #[serde(default)]
 pub struct Ui { pub animations: bool, pub preview: bool, pub show_hidden: bool, pub accent: String }
-#[derive(Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone)]
 #[serde(default)]
-pub struct Shell { pub editor: String }
+pub struct Shell { pub editor: String, pub toggle_key: String }
 #[derive(Deserialize, Clone)]
 #[serde(default)]
 pub struct Safety { pub confirm_destructive: bool }
@@ -35,6 +36,9 @@ pub struct Config {
 }
 
 impl Default for Ui { fn default() -> Self { Ui { animations: true, preview: true, show_hidden: false, accent: "cyan".into() } } }
+impl Default for Shell {
+    fn default() -> Self { Shell { editor: String::new(), toggle_key: "ctrl+backslash".into() } }
+}
 impl Default for Safety { fn default() -> Self { Safety { confirm_destructive: true } } }
 
 pub fn path() -> PathBuf {
@@ -217,6 +221,15 @@ mod tests {
         let updated = format_accent_toml(initial, "magenta");
         let cfg: Config = toml::from_str(&updated).unwrap();
         assert_eq!(cfg.ui.accent, "magenta");
+    }
+
+    #[test]
+    fn shell_toggle_key_has_a_default_and_can_be_configured() {
+        let defaults: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        assert_eq!(defaults.shell.toggle_key, "ctrl+backslash");
+
+        let custom: Config = toml::from_str("[shell]\neditor = \"vim\"\ntoggle_key = \"alt+space\"\n").unwrap();
+        assert_eq!(custom.shell.toggle_key, "alt+space");
     }
 
     #[test]
