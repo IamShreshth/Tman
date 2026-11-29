@@ -1,6 +1,22 @@
 pub fn script(shell: &str) -> Option<String> {
     match shell {
         "zsh" => Some(r#"# tman zsh integration: eval "$(tman init zsh)"
+autoload -Uz add-zsh-hook
+_tman_osc_precmd() {
+  local exit_status=$?
+  local uri_path=${PWD//\%/%25}
+  uri_path=${uri_path// /%20}
+  printf '\e]7;file://%s\a' "$uri_path"
+  printf '\e]133;D;%d\a' "$exit_status"
+  printf '\e]133;A\a'
+}
+_tman_osc_preexec() {
+  printf '\e]133;B\a'
+}
+add-zsh-hook precmd _tman_osc_precmd
+add-zsh-hook preexec _tman_osc_preexec
+precmd_functions=(_tman_osc_precmd ${precmd_functions:#_tman_osc_precmd})
+preexec_functions=(_tman_osc_preexec ${preexec_functions:#_tman_osc_preexec})
 tman() {
   if [[ $# -eq 0 || "$1" == "ui" ]]; then
     local hist out mode cmd
@@ -73,9 +89,17 @@ mod tests {
 
         assert!(zsh.contains("tman()"));
         assert!(zsh.contains("print -z"));
+        assert!(zsh.contains("add-zsh-hook precmd _tman_osc_precmd"));
+        assert!(zsh.contains("add-zsh-hook preexec _tman_osc_preexec"));
+        assert!(zsh.contains(r"printf '\e]7;file://%s\a'"));
+        assert!(zsh.contains(r"printf '\e]133;D;%d\a'"));
+        assert!(zsh.contains(r"printf '\e]133;A\a'"));
+        assert!(zsh.contains(r"printf '\e]133;B\a'"));
         assert!(bash.contains("tman()"));
+        assert!(!bash.contains("_tman_osc_"));
         assert!(bash.contains("eval \"$cmd\""));
         assert!(fish.contains("function tman"));
+        assert!(!fish.contains("_tman_osc_"));
         assert!(fish.contains("commandline -r -- \"$cmd\""));
         assert!(!zsh.contains("bindkey"));
         assert!(!bash.contains("bind -x"));

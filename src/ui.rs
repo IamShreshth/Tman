@@ -2,7 +2,7 @@ use crate::app::{Action, App, Mode, Overlay};
 use crate::config::Config;
 use crate::fs::{display_path, shell_quote};
 use crate::key::{encode_key, encode_paste, SessionMode, ToggleKey};
-use crate::shell::ShellPane;
+use crate::shell::{ShellEvent, ShellPane};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
@@ -65,9 +65,18 @@ pub fn run() -> io::Result<Option<String>> {
         } else {
             Duration::from_millis(16)
         };
-        shell.wait_for_output(wait)?;
+        for event in shell.wait_for_output(wait)? {
+            match event {
+                ShellEvent::Cwd(cwd) => app.follow_shell_cwd(cwd),
+                ShellEvent::CommandFinished(_status) => app.refresh_after_shell_command(),
+            }
+        }
         if event::poll(Duration::from_millis(1))? {
-            match event::read()? {
+            let input = event::read()?;
+            if matches!(&input, Event::Key(key) if key.kind == KeyEventKind::Press) {
+                app.notice = None;
+            }
+            match input {
                 Event::Key(k) if k.kind == KeyEventKind::Press && toggle_key.matches(k) => {
                     session_mode = match session_mode {
                         SessionMode::Nav => SessionMode::Shell,
@@ -95,11 +104,29 @@ pub fn run() -> io::Result<Option<String>> {
                         shell.write_input(&bytes)?;
                     }
                 }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::NONE
+                    && k.code == KeyCode::Char('C')
+                    && app.overlay.is_none()
+                    && !app.searching =>
+                {
+                    let command = format!("cd -- {}", shell_quote(&app.cwd.to_string_lossy()));
+                    send_to_shell(&mut app, &mut shell, &mut session_mode, &command, true)?;
+                }
                 Event::Key(k) if session_mode == SessionMode::Nav && k.kind == KeyEventKind::Press => {
                     let action = app.on_key(k);
-                    dispatch_action(&mut app, action, |cwd, command| {
-                        suspend_run(cwd, command, &mut term, &mut tty)
-                    })?;
+                    match action {
+                        Action::Run(command) => {
+                            send_to_shell(&mut app, &mut shell, &mut session_mode, &command, true)?;
+                        }
+                        Action::Insert(command) => {
+                            send_to_shell(&mut app, &mut shell, &mut session_mode, &command, false)?;
+                        }
+                        action => dispatch_action(&mut app, action, |cwd, command| {
+                            suspend_run(cwd, command, &mut term, &mut tty)
+                        })?,
+                    }
                 }
                 Event::Paste(text) if session_mode == SessionMode::Shell => {
                     let bytes = encode_paste(&text, shell.bracketed_paste());
@@ -114,6 +141,28 @@ pub fn run() -> io::Result<Option<String>> {
         }
     }
     Ok(app.result.take())
+}
+
+fn send_to_shell(
+    app: &mut App,
+    shell: &mut ShellPane,
+    session_mode: &mut SessionMode,
+    text: &str,
+    execute: bool,
+) -> io::Result<()> {
+    if !shell.prompt_ready() || shell.is_exited() {
+        app.notice = Some(
+            "Shell prompt is busy or zsh hooks are not loaded; input not sent.".into(),
+        );
+        return Ok(());
+    }
+    let mut input = text.as_bytes().to_vec();
+    if execute {
+        input.push(b'\r');
+    }
+    shell.write_input(&input)?;
+    *session_mode = SessionMode::Shell;
+    Ok(())
 }
 
 fn dispatch_action(
@@ -539,6 +588,12 @@ fn footer(
     hud_visible: bool,
 ) -> Line<'static> {
     let toggle_key = app.cfg.shell.toggle_key.as_str();
+    if let Some(notice) = &app.notice {
+        return Line::styled(
+            format!(" {notice}"),
+            Style::default().fg(Color::Rgb(240, 200, 90)),
+        );
+    }
     if !hud_visible {
         return Line::from(vec![
             Span::raw(" "),
@@ -555,7 +610,7 @@ fn footer(
     }
 
     let extra_hint = if app.overlay.is_none() && !app.searching {
-        format!("  {toggle_key} Shell · h Hide HUD")
+        format!("  {toggle_key} Shell · C cd shell · h Hide HUD")
     } else {
         format!("  {toggle_key} Shell")
     };

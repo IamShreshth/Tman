@@ -1,7 +1,7 @@
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -10,6 +10,16 @@ enum ReaderEvent {
     Updated,
     Closed,
     Failed(String),
+    Cwd(PathBuf),
+    PromptReady,
+    CommandStarted,
+    CommandFinished(i32),
+}
+
+#[derive(Debug)]
+pub enum ShellEvent {
+    Cwd(PathBuf),
+    CommandFinished(i32),
 }
 
 pub struct ShellPane {
@@ -22,6 +32,7 @@ pub struct ShellPane {
     size: PtySize,
     exited: Option<u32>,
     reader_closed: bool,
+    prompt_ready: bool,
 }
 
 impl ShellPane {
@@ -72,6 +83,7 @@ impl ShellPane {
             size,
             exited: None,
             reader_closed: false,
+            prompt_ready: false,
         })
     }
 
@@ -80,16 +92,11 @@ impl ShellPane {
         render(parser.screen())
     }
 
-    pub fn wait_for_output(&mut self, timeout: Duration) -> io::Result<bool> {
-        let mut updated = false;
+    pub fn wait_for_output(&mut self, timeout: Duration) -> io::Result<Vec<ShellEvent>> {
+        let mut events = Vec::new();
         let mut reader_error = None;
         match self.reader_events.recv_timeout(timeout) {
-            Ok(ReaderEvent::Updated) => updated = true,
-            Ok(ReaderEvent::Closed) => {
-                self.reader_closed = true;
-                updated = true;
-            }
-            Ok(ReaderEvent::Failed(error)) => reader_error = Some(error),
+            Ok(event) => reader_error = self.consume_reader_event(event, &mut events),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) if !self.reader_closed => {
                 reader_error = Some("PTY reader thread disconnected".to_string());
@@ -98,14 +105,11 @@ impl ShellPane {
         }
         loop {
             match self.reader_events.try_recv() {
-                Ok(ReaderEvent::Updated) => updated = true,
-                Ok(ReaderEvent::Closed) => {
-                    self.reader_closed = true;
-                    updated = true;
-                }
-                Ok(ReaderEvent::Failed(error)) => {
-                    reader_error = Some(error);
-                    break;
+                Ok(event) => {
+                    if let Some(error) = self.consume_reader_event(event, &mut events) {
+                        reader_error = Some(error);
+                        break;
+                    }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -119,7 +123,6 @@ impl ShellPane {
         if self.exited.is_none() {
             if let Some(status) = self.child.try_wait()? {
                 self.exited = Some(status.exit_code());
-                updated = true;
             }
         }
         if self.exited.is_none() {
@@ -127,7 +130,26 @@ impl ShellPane {
                 return Err(io::Error::new(io::ErrorKind::Other, error));
             }
         }
-        Ok(updated)
+        Ok(events)
+    }
+
+    fn consume_reader_event(
+        &mut self,
+        event: ReaderEvent,
+        events: &mut Vec<ShellEvent>,
+    ) -> Option<String> {
+        match event {
+            ReaderEvent::Updated => {}
+            ReaderEvent::Closed => self.reader_closed = true,
+            ReaderEvent::Failed(error) => return Some(error),
+            ReaderEvent::Cwd(path) => events.push(ShellEvent::Cwd(path)),
+            ReaderEvent::PromptReady => self.prompt_ready = true,
+            ReaderEvent::CommandStarted => self.prompt_ready = false,
+            ReaderEvent::CommandFinished(status) => {
+                events.push(ShellEvent::CommandFinished(status));
+            }
+        }
+        None
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) -> io::Result<()> {
@@ -164,6 +186,10 @@ impl ShellPane {
         self.exited.is_some()
     }
 
+    pub fn prompt_ready(&self) -> bool {
+        self.prompt_ready
+    }
+
     pub fn exit_code(&self) -> Option<u32> {
         self.exited
     }
@@ -184,6 +210,7 @@ fn read_pty(
     sender: mpsc::Sender<ReaderEvent>,
 ) {
     let mut buffer = [0; 4096];
+    let mut osc = OscParser::default();
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => {
@@ -191,6 +218,11 @@ fn read_pty(
                 return;
             }
             Ok(count) => {
+                for event in osc.feed(&buffer[..count]) {
+                    if sender.send(event).is_err() {
+                        return;
+                    }
+                }
                 match parser.lock() {
                     Ok(mut parser) => parser.process(&buffer[..count]),
                     Err(error) => {
@@ -208,6 +240,140 @@ fn read_pty(
                 return;
             }
         }
+    }
+}
+
+const MAX_OSC_LENGTH: usize = 4096;
+
+#[derive(Default)]
+struct OscParser {
+    state: OscState,
+}
+
+#[derive(Default)]
+enum OscState {
+    #[default]
+    Ground,
+    Escape,
+    Collect(Vec<u8>),
+    CollectEscape(Vec<u8>),
+}
+
+impl OscParser {
+    fn feed(&mut self, bytes: &[u8]) -> Vec<ReaderEvent> {
+        let mut events = Vec::new();
+        for &byte in bytes {
+            let state = std::mem::take(&mut self.state);
+            self.state = match state {
+                OscState::Ground if byte == 0x1b => OscState::Escape,
+                OscState::Ground => OscState::Ground,
+                OscState::Escape if byte == b']' => OscState::Collect(Vec::new()),
+                OscState::Escape if byte == 0x1b => OscState::Escape,
+                OscState::Escape => OscState::Ground,
+                OscState::Collect(payload) if byte == 0x07 => {
+                    if let Some(event) = parse_osc(&payload) {
+                        events.push(event);
+                    }
+                    OscState::Ground
+                }
+                OscState::Collect(payload) if byte == 0x1b => {
+                    OscState::CollectEscape(payload)
+                }
+                OscState::Collect(mut payload) => {
+                    if append_osc_byte(&mut payload, byte) {
+                        OscState::Collect(payload)
+                    } else {
+                        OscState::Ground
+                    }
+                }
+                OscState::CollectEscape(payload) if byte == b'\\' => {
+                    if let Some(event) = parse_osc(&payload) {
+                        events.push(event);
+                    }
+                    OscState::Ground
+                }
+                OscState::CollectEscape(payload) if byte == 0x07 => {
+                    if let Some(event) = parse_osc(&payload) {
+                        events.push(event);
+                    }
+                    OscState::Ground
+                }
+                OscState::CollectEscape(payload) if byte == 0x1b => {
+                    OscState::CollectEscape(payload)
+                }
+                OscState::CollectEscape(mut payload) => {
+                    if append_osc_byte(&mut payload, 0x1b)
+                        && append_osc_byte(&mut payload, byte)
+                    {
+                        OscState::Collect(payload)
+                    } else {
+                        OscState::Ground
+                    }
+                }
+            };
+        }
+        events
+    }
+}
+
+fn append_osc_byte(payload: &mut Vec<u8>, byte: u8) -> bool {
+    if payload.len() == MAX_OSC_LENGTH {
+        false
+    } else {
+        payload.push(byte);
+        true
+    }
+}
+
+fn parse_osc(payload: &[u8]) -> Option<ReaderEvent> {
+    let payload = std::str::from_utf8(payload).ok()?;
+    if let Some(uri) = payload.strip_prefix("7;") {
+        return file_uri_path(uri).map(ReaderEvent::Cwd);
+    }
+    let marker = payload.strip_prefix("133;")?;
+    match marker {
+        "A" => Some(ReaderEvent::PromptReady),
+        "B" => Some(ReaderEvent::CommandStarted),
+        _ => marker
+            .strip_prefix("D;")
+            .and_then(|status| status.split(';').next())
+            .and_then(|status| status.parse().ok())
+            .map(ReaderEvent::CommandFinished),
+    }
+}
+
+fn file_uri_path(uri: &str) -> Option<PathBuf> {
+    let remainder = uri.strip_prefix("file://")?;
+    let path_start = remainder.find('/')?;
+    let decoded = percent_decode(&remainder[path_start..])?;
+    let path = PathBuf::from(decoded);
+    path.is_absolute().then_some(path)
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let high = *bytes.get(index + 1)?;
+            let low = *bytes.get(index + 2)?;
+            decoded.push((hex_value(high)? << 4) | hex_value(low)?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -233,5 +399,61 @@ mod tests {
         assert!(shell.is_exited(), "embedded shell did not exit");
         assert_eq!(shell.exit_code(), Some(0));
         assert!(shell.with_screen(|screen| screen.contents().contains("TMAN_PTY_OK")));
+    }
+
+    #[test]
+    fn pty_delivers_osc_events_and_tracks_prompt_readiness() {
+        let mut shell = ShellPane::with_shell(Path::new("/"), 24, 80, "/bin/sh".into()).unwrap();
+        shell
+            .write_input(
+                b"printf '\\033]7;file://localhost/tmp\\007\\033]133;B\\007\\033]133;D;4\\007\\033]133;A\\007'\r",
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            events.extend(shell.wait_for_output(Duration::from_millis(25)).unwrap());
+            if shell.prompt_ready()
+                && events
+                    .iter()
+                    .any(|event| matches!(event, ShellEvent::CommandFinished(4)))
+            {
+                break;
+            }
+        }
+        assert!(events.iter().any(
+            |event| matches!(event, ShellEvent::Cwd(path) if path == Path::new("/tmp"))
+        ));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, ShellEvent::CommandFinished(4))));
+        assert!(shell.prompt_ready());
+    }
+
+    #[test]
+    fn osc_events_survive_chunk_boundaries_and_st_termination() {
+        let mut parser = OscParser::default();
+        let mut events = parser.feed(b"\x1b]7;file://localhost/tmp/a%20b\x1b");
+        events.extend(parser.feed(
+            b"\\\x1b]133;B\x07\x1b]133;D;7\x07\x1b]133;A\x07",
+        ));
+        assert!(matches!(
+            events.as_slice(),
+            [
+                ReaderEvent::Cwd(path),
+                ReaderEvent::CommandStarted,
+                ReaderEvent::CommandFinished(7),
+                ReaderEvent::PromptReady
+            ] if path == Path::new("/tmp/a b")
+        ));
+    }
+
+    #[test]
+    fn osc_parser_ignores_malformed_and_oversized_sequences() {
+        let mut parser = OscParser::default();
+        assert!(parser.feed(b"\x1b]7;file://localhost/%XX\x07").is_empty());
+        let oversized = format!("\x1b]133;{}\x07", "x".repeat(MAX_OSC_LENGTH + 1));
+        assert!(parser.feed(oversized.as_bytes()).is_empty());
+        assert!(parser.feed(b"\x1b]133;A\x07").iter().any(|event| matches!(event, ReaderEvent::PromptReady)));
     }
 }

@@ -75,6 +75,7 @@ pub struct App {
     pub entered: Instant,
     pub quit: bool,
     pub result: Option<String>,
+    pub notice: Option<String>,
     requested_action: Option<Action>,
     pub state: ListState,
     pub show_hidden: bool,
@@ -87,7 +88,7 @@ impl App {
             show_hidden: cfg.ui.show_hidden, git: git::info(&cwd), start_cwd: cwd.clone(), cwd, cfg,
             mode: Mode::Menu, stack: vec![], items: vec![], filtered: vec![], sel: 0, query: String::new(),
             searching: false, overlay: None, preview: Preview::default(), ctx_cache: None, entered: Instant::now(),
-            quit: false, result: None, requested_action: None, state: ListState::default(), hist: None,
+            quit: false, result: None, notice: None, requested_action: None, state: ListState::default(), hist: None,
         };
         a.rebuild();
         a
@@ -298,6 +299,20 @@ impl App {
             let pos = self.filtered.iter().position(|&i| self.items[i].path.as_deref() == Some(s.as_path()));
             if let Some(pos) = pos { self.sel = pos; self.update_preview(); }
         }
+    }
+    pub fn follow_shell_cwd(&mut self, cwd: PathBuf) {
+        if !cwd.is_absolute() || !cwd.is_dir() || cwd == self.cwd {
+            return;
+        }
+        self.cwd = cwd;
+        self.git = git::info(&self.cwd);
+        self.ctx_cache = None;
+        self.rebuild();
+    }
+    pub fn refresh_after_shell_command(&mut self) {
+        self.git = git::info(&self.cwd);
+        self.ctx_cache = None;
+        self.rebuild();
     }
     fn move_sel(&mut self, d: isize) {
         if self.filtered.is_empty() { return; }
@@ -642,5 +657,22 @@ mod tests {
         app.finish(Cmd::run("git status"));
         assert_eq!(app.take_action(), Action::Run("git status".into()));
         assert!(!app.quit);
+    }
+
+    #[test]
+    fn shell_cwd_refreshes_hud_context_and_ignores_missing_directories() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        let cwd = std::env::temp_dir();
+        app.follow_shell_cwd(cwd.clone());
+        assert_eq!(app.cwd, cwd);
+        assert!(app
+            .preview
+            .lines
+            .iter()
+            .any(|line| line.contains(&tfs::display_path(&cwd))));
+
+        app.refresh_after_shell_command();
+        app.follow_shell_cwd(cwd.join("missing-tman-test-directory"));
+        assert_eq!(app.cwd, cwd);
     }
 }
