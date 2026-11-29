@@ -1,9 +1,12 @@
 use crate::app::{Action, App, Mode, Overlay};
 use crate::config::Config;
 use crate::fs::{display_path, shell_quote};
-use crate::key::{encode_key, encode_paste, SessionMode, ToggleKey};
+use crate::key::{encode_key, encode_mouse, encode_paste, SessionMode, ToggleKey};
 use crate::shell::{ShellEvent, ShellPane};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseEvent, MouseEventKind,
+};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
 use ratatui::backend::CrosstermBackend;
@@ -28,7 +31,7 @@ impl Drop for TermGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         if let Ok(mut tty) = OpenOptions::new().write(true).open("/dev/tty") {
-            let _ = execute!(tty, LeaveAlternateScreen, cursor::Show);
+            let _ = execute!(tty, DisableMouseCapture, LeaveAlternateScreen, cursor::Show);
         }
     }
 }
@@ -55,20 +58,22 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
     }
     enable_raw_mode()?;
     let _guard = TermGuard;
-    execute!(tty, EnterAlternateScreen, cursor::Hide)?;
+    execute!(tty, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
     let mut term = Terminal::new(CrosstermBackend::new(tty.try_clone()?))?;
     let mut app = App::new(cfg, std::env::current_dir()?);
     let toggle_key = ToggleKey::parse(&app.cfg.shell.toggle_key)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid shell.toggle_key: {error}")))?;
     let mut session_mode = SessionMode::Nav;
     let mut hud_visible = true;
-    let mut shell = if overlay_mode {
-        None
+    let mut shells = if overlay_mode {
+        Vec::new()
     } else {
         let size = term.size()?;
         let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
-        Some(ShellPane::new(&app.cwd, shell_rows, shell_cols)?)
+        vec![ShellPane::new(&app.cwd, shell_rows, shell_cols)?]
     };
+    let mut active_tab = 0usize;
+    let mut copy_mode = None;
     loop {
         if overlay_mode {
             term.draw(|f| draw_legacy_overlay(f, &mut app))?;
@@ -90,27 +95,76 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
             }
             continue;
         }
-        let shell = shell.as_mut().expect("persistent session has a shell");
         let size = term.size()?;
         let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
-        shell.resize(shell_rows, shell_cols)?;
-        term.draw(|f| draw(f, &mut app, &shell, session_mode, hud_visible))?;
+        for shell in &mut shells {
+            shell.resize(shell_rows, shell_cols)?;
+        }
+        term.draw(|f| draw(
+            f,
+            &mut app,
+            &shells,
+            active_tab,
+            session_mode,
+            hud_visible,
+            copy_mode,
+        ))?;
         if app.quit || stop.load(Ordering::Relaxed) { break; }
+        let shell = &mut shells[active_tab];
         let wait = if shell.is_exited() {
             Duration::from_millis(250)
         } else {
             Duration::from_millis(16)
         };
-        for event in shell.wait_for_output(wait)? {
+        let active_events = shell.wait_for_output(wait)?;
+        for event in active_events {
             match event {
                 ShellEvent::Cwd(cwd) => app.follow_shell_cwd(cwd),
                 ShellEvent::CommandFinished(_status) => app.refresh_after_shell_command(),
             }
         }
-        if shell.is_exited() {
+        let mut refresh_inactive = false;
+        for (index, shell) in shells.iter_mut().enumerate() {
+            if index != active_tab {
+                let events = shell.wait_for_output(Duration::ZERO)?;
+                if shell.cwd() == app.cwd
+                    && events
+                        .iter()
+                        .any(|event| matches!(event, ShellEvent::CommandFinished(_)))
+                {
+                    refresh_inactive = true;
+                }
+            }
+        }
+        if refresh_inactive {
+            app.refresh_after_shell_command();
+        }
+        let mut active_exited = false;
+        let mut index = 0;
+        while index < shells.len() {
+            if shells[index].is_exited() {
+                if index == active_tab {
+                    active_exited = true;
+                }
+                shells.remove(index);
+                if index < active_tab {
+                    active_tab -= 1;
+                } else if index == active_tab && active_tab == shells.len() {
+                    active_tab = active_tab.saturating_sub(1);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if shells.is_empty() {
             app.quit = true;
             break;
         }
+        if active_exited {
+            copy_mode = None;
+            app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+        }
+        let shell = &mut shells[active_tab];
         if event::poll(Duration::from_millis(1))? {
             let input = event::read()?;
             if matches!(&input, Event::Key(key) if key.kind == KeyEventKind::Press) {
@@ -118,10 +172,46 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
             }
             match input {
                 Event::Key(k) if k.kind == KeyEventKind::Press && toggle_key.matches(k) => {
+                    copy_mode = None;
                     session_mode = match session_mode {
                         SessionMode::Nav => SessionMode::Shell,
                         SessionMode::Shell => SessionMode::Nav,
                     };
+                }
+                Event::Key(k) if copy_mode.is_some() && k.kind == KeyEventKind::Press => {
+                    let mut selection = copy_mode.unwrap();
+                    let rows = shell.with_screen(|screen| screen.size().0);
+                    match k.code {
+                        KeyCode::Up => selection.cursor = selection.cursor.saturating_sub(1),
+                        KeyCode::Down => {
+                            selection.cursor =
+                                selection.cursor.saturating_add(1).min(rows.saturating_sub(1));
+                        }
+                        KeyCode::Home => selection.cursor = 0,
+                        KeyCode::End => selection.cursor = rows.saturating_sub(1),
+                        KeyCode::PageUp => shell.scrollback_by(rows as isize),
+                        KeyCode::PageDown => shell.scrollback_by(-(rows as isize)),
+                        KeyCode::Char('v') if k.modifiers == KeyModifiers::NONE => {
+                            selection.anchor = selection.cursor;
+                        }
+                        KeyCode::Char('y') if k.modifiers == KeyModifiers::NONE => {
+                            let text = shell.copy_lines(selection.anchor, selection.cursor);
+                            match copy_to_clipboard(&text) {
+                                Ok(()) => {
+                                    app.notice = Some("Copied selection to clipboard.".into());
+                                    copy_mode = None;
+                                }
+                                Err(error) => {
+                                    app.notice = Some(format!("Clipboard copy failed: {error}"));
+                                }
+                            }
+                        }
+                        KeyCode::Esc | KeyCode::Char('q') => copy_mode = None,
+                        _ => {}
+                    }
+                    if copy_mode.is_some() {
+                        copy_mode = Some(selection);
+                    }
                 }
                 Event::Key(k) if k.kind == KeyEventKind::Press
                     && !k.modifiers.contains(KeyModifiers::CONTROL)
@@ -137,12 +227,73 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                     };
                 }
                 Event::Key(k) if session_mode == SessionMode::Shell
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::NONE
+                    && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown)
+                    && shell.prompt_ready()
+                    && !shell.with_screen(vt100::Screen::alternate_screen) =>
+                {
+                    let rows = shell.with_screen(|screen| screen.size().0) as isize;
+                    shell.scrollback_by(if k.code == KeyCode::PageUp { rows } else { -rows });
+                }
+                Event::Key(k) if session_mode == SessionMode::Shell
                     && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
                     if !toggle_key.matches(k) {
                         let bytes = encode_key(k, shell.application_cursor());
                         shell.write_input(&bytes)?;
                     }
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Char('t' | 'T'))
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    let (rows, cols) = shell_size(size.width, size.height, hud_visible);
+                    shells.push(ShellPane::new(&app.cwd, rows, cols)?);
+                    active_tab = shells.len() - 1;
+                    app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Char('w' | 'W'))
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    shells.remove(active_tab);
+                    if shells.is_empty() {
+                        app.quit = true;
+                    } else {
+                        active_tab = active_tab.min(shells.len() - 1);
+                        app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+                    }
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Left | KeyCode::Right)
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    active_tab = if k.code == KeyCode::Left {
+                        (active_tab + shells.len() - 1) % shells.len()
+                    } else {
+                        (active_tab + 1) % shells.len()
+                    };
+                    app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::NONE
+                    && k.code == KeyCode::Char('v')
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    let row = shell.with_screen(|screen| screen.cursor_position().0);
+                    copy_mode = Some(CopyMode { anchor: row, cursor: row });
                 }
                 Event::Key(k) if session_mode == SessionMode::Nav
                     && k.kind == KeyEventKind::Press
@@ -172,12 +323,36 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                     let bytes = encode_paste(&text, shell.bracketed_paste());
                     shell.write_input(&bytes)?;
                 }
+                Event::Mouse(mouse) if copy_mode.is_some()
+                    && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
+                {
+                    shell.scrollback_by(if mouse.kind == MouseEventKind::ScrollUp { 5 } else { -5 });
+                }
+                Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible))
+                    && session_mode == SessionMode::Shell
+                    && shell.mouse_protocol_mode() != vt100::MouseProtocolMode::None =>
+                {
+                    let area = shell_pane_area(size.width, size.height, hud_visible);
+                    let mouse = localize_mouse(mouse, area);
+                    let bytes = encode_mouse(mouse, shell.mouse_protocol_encoding());
+                    shell.write_input(&bytes)?;
+                }
+                Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible))
+                    && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
+                {
+                    shell.scrollback_by(if mouse.kind == MouseEventKind::ScrollUp { 5 } else { -5 });
+                }
                 Event::Resize(width, height) => {
                     let (rows, cols) = shell_size(width, height, hud_visible);
-                    shell.resize(rows, cols)?;
+                    for shell in &mut shells {
+                        shell.resize(rows, cols)?;
+                    }
                 }
                 _ => {}
             }
+        }
+        if app.quit {
+            break;
         }
     }
     Ok(app.result.take())
@@ -400,12 +575,14 @@ fn block<'a>(title: String, c: Color) -> Block<'a> {
         .border_style(Style::default().fg(c)).title(Span::styled(format!(" {title} "), Style::default().fg(c).add_modifier(Modifier::BOLD)))
 }
 
-pub fn draw(
+fn draw(
     f: &mut Frame,
     app: &mut App,
-    shell: &ShellPane,
+    shells: &[ShellPane],
+    active_tab: usize,
     session_mode: SessionMode,
     hud_visible: bool,
+    copy_mode: Option<CopyMode>,
 ) {
     let area = f.size();
     let acc = accent(app);
@@ -414,7 +591,13 @@ pub fn draw(
         return;
     }
     let rows = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(3), Constraint::Length(1)]).split(area);
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
 
     // header: where am I
     let mut h = vec![Span::styled(display_path(&app.cwd), Style::default().add_modifier(Modifier::BOLD))];
@@ -425,38 +608,72 @@ pub fn draw(
         }
         h.push(Span::styled(format!("  +{} ~{} ?{}", g.staged, g.modified, g.untracked), Style::default().fg(DIM)));
     }
-    let mode_label = match session_mode {
-        SessionMode::Nav => "NAV",
-        SessionMode::Shell => "SHELL",
+    let mode_label = match (copy_mode, session_mode) {
+        (Some(_), _) => "COPY",
+        (None, SessionMode::Nav) => "NAV",
+        (None, SessionMode::Shell) => "SHELL",
     };
     f.render_widget(
         Paragraph::new(Line::from(h)).block(block(format!("tman · {mode_label}"), acc)),
         rows[0],
     );
 
-    let (shell_area, hud_area) = main_areas(rows[1], hud_visible);
+    draw_tab_bar(f, shells, active_tab, rows[1], acc);
+    let (shell_area, hud_area) = main_areas(rows[2], hud_visible);
+    let shell = &shells[active_tab];
+    let selected_rows = copy_mode.map(|mode| {
+        (
+            mode.anchor.min(mode.cursor),
+            mode.anchor.max(mode.cursor),
+            mode.cursor,
+        )
+    });
     draw_shell(
         f,
         shell,
         shell_area,
         acc,
-        !hud_visible || session_mode == SessionMode::Shell,
+        !hud_visible || session_mode == SessionMode::Shell || copy_mode.is_some(),
+        selected_rows,
     );
     if let Some(hud_area) = hud_area {
-        draw_hud(f, app, hud_area, acc, session_mode == SessionMode::Nav);
+        draw_hud(
+            f,
+            app,
+            hud_area,
+            acc,
+            session_mode == SessionMode::Nav && copy_mode.is_none(),
+        );
     }
 
     f.render_widget(
-        Paragraph::new(footer(
-            app,
-            acc,
-            rows[2].width,
-            session_mode,
-            hud_visible,
-        )),
-        rows[2],
+        Paragraph::new(if copy_mode.is_some() {
+            copy_footer(app)
+        } else {
+            footer(app, acc, rows[3].width, session_mode, hud_visible)
+        }),
+        rows[3],
     );
     if let Some(ov) = &app.overlay { draw_overlay(f, ov, acc, area); }
+}
+
+#[derive(Clone, Copy)]
+struct CopyMode {
+    anchor: u16,
+    cursor: u16,
+}
+
+fn draw_tab_bar(f: &mut Frame, shells: &[ShellPane], active_tab: usize, area: Rect, accent: Color) {
+    let tabs = shells.iter().enumerate().map(|(index, _)| {
+        let label = format!(" {} zsh ", index + 1);
+        let style = if index == active_tab {
+            Style::default().fg(Color::Black).bg(accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(DIM)
+        };
+        Span::styled(label, style)
+    });
+    f.render_widget(Paragraph::new(Line::from_iter(tabs)), area);
 }
 
 fn draw_legacy_overlay(f: &mut Frame, app: &mut App) {
@@ -568,7 +785,14 @@ fn draw_preview(f: &mut Frame, app: &App, area: Rect, accent: Color) {
     );
 }
 
-fn draw_shell(f: &mut Frame, shell: &ShellPane, area: Rect, accent: Color, focused: bool) {
+fn draw_shell(
+    f: &mut Frame,
+    shell: &ShellPane,
+    area: Rect,
+    accent: Color,
+    focused: bool,
+    selected_rows: Option<(u16, u16, u16)>,
+) {
     let title = match shell.exit_code() {
         Some(code) => format!("SHELL EXITED ({code})"),
         None if focused => "SHELL · FOCUS".to_string(),
@@ -587,6 +811,15 @@ fn draw_shell(f: &mut Frame, shell: &ShellPane, area: Rect, accent: Color, focus
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
+                if let Some((first, last, cursor)) = selected_rows {
+                    if (first..=last).contains(&row) {
+                        bg = if row == cursor {
+                            Color::Rgb(75, 95, 125)
+                        } else {
+                            Color::Rgb(48, 62, 82)
+                        };
+                    }
+                }
                 let mut style = Style::default().fg(fg).bg(bg);
                 if cell.bold() { style = style.add_modifier(Modifier::BOLD); }
                 if cell.dim() { style = style.add_modifier(Modifier::DIM); }
@@ -600,7 +833,7 @@ fn draw_shell(f: &mut Frame, shell: &ShellPane, area: Rect, accent: Color, focus
                 }
             }
         }
-        if screen.hide_cursor() {
+        if screen.hide_cursor() || screen.scrollback() > 0 {
             None
         } else {
             let (row, col) = screen.cursor_position();
@@ -626,10 +859,65 @@ fn shell_size(width: u16, height: u16, hud_visible: bool) -> (u16, u16) {
         return (height.max(1), width.max(1));
     }
     let rows = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(3), Constraint::Length(1)]).split(area);
-    let (shell_area, _) = main_areas(rows[1], hud_visible);
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let (shell_area, _) = main_areas(rows[2], hud_visible);
     let inner = block("SHELL".into(), Color::Reset).inner(shell_area);
     (inner.height.max(1), inner.width.max(1))
+}
+
+fn shell_pane_area(width: u16, height: u16, hud_visible: bool) -> Rect {
+    let area = Rect::new(0, 0, width, height);
+    if width < 40 || height < 10 {
+        return area;
+    }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    main_areas(rows[2], hud_visible).0
+}
+
+fn is_shell_area(mouse: MouseEvent, area: Rect) -> bool {
+    mouse.column >= area.x
+        && mouse.column < area.x.saturating_add(area.width)
+        && mouse.row >= area.y
+        && mouse.row < area.y.saturating_add(area.height)
+}
+
+fn localize_mouse(mut mouse: MouseEvent, area: Rect) -> MouseEvent {
+    let inner = block("SHELL".into(), Color::Reset).inner(area);
+    mouse.column = mouse.column.saturating_sub(inner.x);
+    mouse.row = mouse.row.saturating_sub(inner.y);
+    mouse
+}
+
+fn copy_to_clipboard(text: &str) -> io::Result<()> {
+    let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::BrokenPipe, "pbcopy did not accept standard input")
+    })?;
+    let write_result = stdin.write_all(text.as_bytes());
+    drop(stdin);
+    let status = child.wait()?;
+    write_result?;
+    if !status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("pbcopy exited with status {status}"),
+        ));
+    }
+    Ok(())
 }
 
 fn style_preview_line(l: &str, acc: Color) -> Line<'static> {
@@ -730,7 +1018,7 @@ fn footer(
     }
 
     let extra_hint = if app.overlay.is_none() && !app.searching {
-        format!("  {toggle_key} Shell · C cd shell · h Hide HUD")
+        format!("  {toggle_key} Shell · C cd · v copy · h Hide · ^T new · ^W close · ^←/→ tabs")
     } else {
         format!("  {toggle_key} Shell")
     };
@@ -738,6 +1026,19 @@ fn footer(
     let mut line = hud_footer(app, acc, available_width);
     line.spans.push(Span::styled(extra_hint, Style::default().fg(DIM)));
     line
+}
+
+fn copy_footer(app: &App) -> Line<'static> {
+    if let Some(notice) = &app.notice {
+        return Line::styled(
+            format!(" {notice}"),
+            Style::default().fg(Color::Rgb(240, 200, 90)),
+        );
+    }
+    Line::from(vec![
+        Span::styled(" COPY ", Style::default().fg(Color::Black).bg(accent(app)).add_modifier(Modifier::BOLD)),
+        Span::styled(" ↑↓ select · v anchor · y copy to pbcopy · PgUp/PgDn scroll · Esc cancel", Style::default().fg(DIM)),
+    ])
 }
 
 fn hud_footer(app: &App, acc: Color, width: u16) -> Line<'static> {
@@ -862,7 +1163,7 @@ mod tests {
         let app = App::new(Config::default(), std::env::current_dir().unwrap());
         assert!(footer(&app, Color::White, 100, SessionMode::Nav, true)
             .to_string()
-            .contains("h Hide HUD"));
+            .contains("h Hide"));
         assert!(footer(&app, Color::White, 100, SessionMode::Shell, true)
             .to_string()
             .contains("keys go to shell"));

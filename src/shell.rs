@@ -30,6 +30,7 @@ pub struct ShellPane {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     _reader_thread: JoinHandle<()>,
     size: PtySize,
+    cwd: PathBuf,
     exited: Option<u32>,
     reader_closed: bool,
     prompt_ready: bool,
@@ -82,6 +83,7 @@ impl ShellPane {
             child,
             _reader_thread: reader_thread,
             size,
+            cwd: cwd.to_path_buf(),
             exited: None,
             reader_closed: false,
             prompt_ready: false,
@@ -143,7 +145,11 @@ impl ShellPane {
             ReaderEvent::Updated => {}
             ReaderEvent::Closed => self.reader_closed = true,
             ReaderEvent::Failed(error) => return Some(error),
-            ReaderEvent::Cwd(path) => events.push(ShellEvent::Cwd(path)),
+            ReaderEvent::Cwd(path) if path.is_dir() => {
+                self.cwd = path.clone();
+                events.push(ShellEvent::Cwd(path));
+            }
+            ReaderEvent::Cwd(_) => {}
             ReaderEvent::PromptReady => self.prompt_ready = true,
             ReaderEvent::CommandStarted => self.prompt_ready = false,
             ReaderEvent::CommandFinished(status) => {
@@ -179,8 +185,54 @@ impl ShellPane {
         self.with_screen(vt100::Screen::application_cursor)
     }
 
+    pub fn mouse_protocol_mode(&self) -> vt100::MouseProtocolMode {
+        self.with_screen(vt100::Screen::mouse_protocol_mode)
+    }
+
+    pub fn mouse_protocol_encoding(&self) -> vt100::MouseProtocolEncoding {
+        self.with_screen(vt100::Screen::mouse_protocol_encoding)
+    }
+
     pub fn bracketed_paste(&self) -> bool {
         self.with_screen(vt100::Screen::bracketed_paste)
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    pub fn scrollback_by(&mut self, rows: isize) {
+        let mut parser = self.parser.lock().expect("PTY parser mutex poisoned");
+        let screen = parser.screen_mut();
+        let current = screen.scrollback();
+        let target = if rows < 0 {
+            current.saturating_sub(rows.unsigned_abs())
+        } else {
+            current.saturating_add(rows as usize)
+        };
+        screen.set_scrollback(target);
+    }
+
+    pub fn copy_lines(&self, first: u16, last: u16) -> String {
+        self.with_screen(|screen| {
+            let (rows, cols) = screen.size();
+            let start = first.min(last).min(rows.saturating_sub(1));
+            let end = first.max(last).min(rows.saturating_sub(1));
+            (start..=end)
+                .map(|row| {
+                    let mut line = String::new();
+                    for col in 0..cols {
+                        if let Some(cell) = screen.cell(row, col) {
+                            if !cell.is_wide_continuation() {
+                                line.push_str(cell.contents());
+                            }
+                        }
+                    }
+                    line.trim_end().to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
     }
 
     pub fn is_exited(&self) -> bool {
@@ -430,6 +482,33 @@ mod tests {
             .iter()
             .any(|event| matches!(event, ShellEvent::CommandFinished(4))));
         assert!(shell.prompt_ready());
+    }
+
+    #[test]
+    fn pty_scrollback_changes_visible_text_and_supports_line_copy() {
+        let mut shell = ShellPane::with_shell(Path::new("/"), 3, 40, "/bin/sh".into()).unwrap();
+        shell
+            .write_input(
+                b"printf 'SCROLL_A\\nSCROLL_B\\nSCROLL_C\\nSCROLL_D\\nSCROLL_E\\nEND_OUTPUT_MARKER\\n'\r",
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && !shell.with_screen(|screen| {
+                screen
+                    .contents()
+                    .lines()
+                    .any(|line| line.trim() == "END_OUTPUT_MARKER")
+            })
+        {
+            shell.wait_for_output(Duration::from_millis(25)).unwrap();
+        }
+        let bottom = shell.with_screen(|screen| screen.contents());
+        assert!(bottom.contains("END_OUTPUT_MARKER"));
+        shell.scrollback_by(1);
+        let earlier = shell.with_screen(|screen| screen.contents());
+        assert_ne!(bottom, earlier);
+        assert!(!shell.copy_lines(0, 1).is_empty());
     }
 
     #[test]

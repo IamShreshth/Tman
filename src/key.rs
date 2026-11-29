@@ -1,4 +1,4 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionMode {
@@ -122,6 +122,78 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     }
 }
 
+pub fn encode_mouse(
+    event: MouseEvent,
+    encoding: vt100::MouseProtocolEncoding,
+) -> Vec<u8> {
+    let (mut code, released) = match event.kind {
+        MouseEventKind::Down(button) => (mouse_button_code(button), false),
+        MouseEventKind::Up(button) => (mouse_button_code(button), true),
+        MouseEventKind::Drag(button) => (mouse_button_code(button) + 32, false),
+        MouseEventKind::Moved => (35, false),
+        MouseEventKind::ScrollUp => (64, false),
+        MouseEventKind::ScrollDown => (65, false),
+        MouseEventKind::ScrollLeft => (66, false),
+        MouseEventKind::ScrollRight => (67, false),
+    };
+    if event.modifiers.contains(KeyModifiers::SHIFT) {
+        code += 4;
+    }
+    if event.modifiers.contains(KeyModifiers::ALT) {
+        code += 8;
+    }
+    if event.modifiers.contains(KeyModifiers::CONTROL) {
+        code += 16;
+    }
+    let column = event.column.saturating_add(1);
+    let row = event.row.saturating_add(1);
+    match encoding {
+        vt100::MouseProtocolEncoding::Sgr => format!(
+            "\x1b[<{code};{column};{row}{}",
+            if released { 'm' } else { 'M' }
+        )
+        .into_bytes(),
+        vt100::MouseProtocolEncoding::Default => {
+            let code = if released { 3 + (code & 28) } else { code };
+            vec![
+                0x1b,
+                b'[',
+                b'M',
+                legacy_mouse_byte(code),
+                legacy_mouse_byte(column),
+                legacy_mouse_byte(row),
+            ]
+        }
+        vt100::MouseProtocolEncoding::Utf8 => {
+            let code = if released { 3 + (code & 28) } else { code };
+            let mut bytes = b"\x1b[M".to_vec();
+            push_mouse_utf8(&mut bytes, code.saturating_add(32));
+            push_mouse_utf8(&mut bytes, column.saturating_add(32));
+            push_mouse_utf8(&mut bytes, row.saturating_add(32));
+            bytes
+        }
+    }
+}
+
+fn legacy_mouse_byte(value: u16) -> u8 {
+    value.saturating_add(32).min(u16::from(u8::MAX)) as u8
+}
+
+fn mouse_button_code(button: MouseButton) -> u16 {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    }
+}
+
+fn push_mouse_utf8(bytes: &mut Vec<u8>, value: u16) {
+    if let Some(character) = char::from_u32(u32::from(value)) {
+        let mut encoded = [0; 4];
+        bytes.extend_from_slice(character.encode_utf8(&mut encoded).as_bytes());
+    }
+}
+
 fn arrow(final_byte: u8, application_cursor: bool) -> Vec<u8> {
     if application_cursor {
         vec![0x1b, b'O', final_byte]
@@ -207,5 +279,23 @@ mod tests {
     fn wraps_paste_only_when_bracketed_mode_is_active() {
         assert_eq!(encode_paste("paste", false), b"paste");
         assert_eq!(encode_paste("paste", true), b"\x1b[200~paste\x1b[201~");
+    }
+
+    #[test]
+    fn encodes_mouse_wheel_for_sgr_and_legacy_modes() {
+        let event = MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: 4,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(
+            encode_mouse(event, vt100::MouseProtocolEncoding::Sgr),
+            b"\x1b[<64;5;3M"
+        );
+        assert_eq!(
+            encode_mouse(event, vt100::MouseProtocolEncoding::Default),
+            b"\x1b[M`%#"
+        );
     }
 }
