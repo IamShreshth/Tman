@@ -11,10 +11,13 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fs::File, path::Path, process::{Command, Stdio}};
+use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use unicode_width::UnicodeWidthStr;
 
 /// Restores the terminal on every exit path: normal return, `?` error, panic unwind.
@@ -31,7 +34,7 @@ impl Drop for TermGuard {
 /// Draws on /dev/tty so stdout stays free to carry the result back to the shell widget.
 pub fn run() -> io::Result<Option<String>> {
     let cfg = Config::load();
-    let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT, signal_hook::consts::SIGHUP] {
@@ -39,9 +42,8 @@ pub fn run() -> io::Result<Option<String>> {
     }
     enable_raw_mode()?;
     let _guard = TermGuard;
-    let mut out = tty;
-    execute!(out, EnterAlternateScreen, cursor::Hide)?;
-    let mut term = Terminal::new(CrosstermBackend::new(out))?;
+    execute!(tty, EnterAlternateScreen, cursor::Hide)?;
+    let mut term = Terminal::new(CrosstermBackend::new(tty.try_clone()?))?;
     let mut app = App::new(cfg, std::env::current_dir()?);
     loop {
         term.draw(|f| draw(f, &mut app))?;
@@ -51,7 +53,9 @@ pub fn run() -> io::Result<Option<String>> {
             if let Event::Key(k) = event::read()? {
                 if k.kind == KeyEventKind::Press {
                     let action = app.on_key(k);
-                    dispatch_action(&mut app, action);
+                    dispatch_action(&mut app, action, |cwd, command| {
+                        suspend_run(cwd, command, &mut term, &mut tty)
+                    })?;
                 }
             }
         }
@@ -59,7 +63,11 @@ pub fn run() -> io::Result<Option<String>> {
     Ok(app.result.take())
 }
 
-fn dispatch_action(app: &mut App, action: Action) {
+fn dispatch_action(
+    app: &mut App,
+    action: Action,
+    mut run: impl FnMut(&Path, &str) -> io::Result<()>,
+) -> io::Result<()> {
     match action {
         Action::None => {}
         Action::Cd(path) => {
@@ -67,14 +75,101 @@ fn dispatch_action(app: &mut App, action: Action) {
             app.quit = true;
         }
         Action::Run(command) => {
-            app.result = Some(format!("x:{command}"));
-            app.quit = true;
+            run(&app.cwd, &command)?;
         }
         Action::Insert(command) => {
             app.result = Some(format!("i:{command}"));
             app.quit = true;
         }
         Action::Quit => app.quit = true,
+    }
+    Ok(())
+}
+
+fn suspend_run(
+    cwd: &Path,
+    command: &str,
+    term: &mut Terminal<CrosstermBackend<File>>,
+    tty: &mut File,
+) -> io::Result<()> {
+    disable_raw_mode()?;
+    execute!(tty, LeaveAlternateScreen, cursor::Show)?;
+
+    let command_result = run_child(cwd, command, tty);
+    let prompt_result = match &command_result {
+        Ok(code) => writeln!(tty, "\r\n[exit {code}] press any key to return to tman"),
+        Err(error) => writeln!(tty, "\r\ntman: {error}"),
+    };
+    let wait_result = if command_result.is_ok() {
+        enable_raw_mode().and_then(|()| wait_for_key())
+    } else {
+        Ok(())
+    };
+    let raw_mode_result = enable_raw_mode();
+    let screen_result = execute!(tty, EnterAlternateScreen, cursor::Hide);
+    let clear_result = term.clear();
+
+    prompt_result?;
+    raw_mode_result?;
+    screen_result?;
+    clear_result?;
+    wait_result?;
+    command_result.map(|_| ())
+}
+
+fn run_child(cwd: &Path, command: &str, tty: &File) -> io::Result<i32> {
+    let shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let mut child = Command::new(shell);
+    child
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::from(tty.try_clone()?))
+        .stdout(Stdio::from(tty.try_clone()?))
+        .stderr(Stdio::from(tty.try_clone()?));
+    unsafe {
+        child.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let _sigint_guard = SigintGuard::ignore()?;
+    let status = child.status()?;
+    Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+fn wait_for_key() -> io::Result<()> {
+    loop {
+        if let Event::Key(key) = event::read()? {
+            if key.kind == KeyEventKind::Press {
+                return Ok(());
+            }
+        }
+    }
+}
+
+struct SigintGuard(libc::sighandler_t);
+
+impl SigintGuard {
+    fn ignore() -> io::Result<Self> {
+        let previous = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        if previous == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for SigintGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::signal(libc::SIGINT, self.0);
+        }
     }
 }
 
@@ -332,14 +427,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dispatcher_preserves_run_and_insert_shell_results() {
+    fn run_child_returns_the_shell_exit_code() {
+        let null = File::open("/dev/null").unwrap();
+        assert_eq!(run_child(Path::new("/"), "exit 7", &null).unwrap(), 7);
+    }
+
+    #[test]
+    fn dispatcher_runs_commands_without_exiting_tman() {
         let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
-        dispatch_action(&mut app, Action::Run("git status".into()));
-        assert_eq!(app.result.as_deref(), Some("x:git status"));
-        assert!(app.quit);
+        let cwd = app.cwd.clone();
+        let mut ran = None;
+        dispatch_action(&mut app, Action::Run("git status".into()), |run_cwd, command| {
+            assert_eq!(run_cwd, cwd);
+            ran = Some(command.to_string());
+            Ok(())
+        }).unwrap();
+        assert_eq!(ran.as_deref(), Some("git status"));
+        assert!(app.result.is_none());
+        assert!(!app.quit);
 
         let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
-        dispatch_action(&mut app, Action::Insert("git status".into()));
+        dispatch_action(&mut app, Action::Insert("git status".into()), |_, _| Ok(())).unwrap();
         assert_eq!(app.result.as_deref(), Some("i:git status"));
         assert!(app.quit);
     }
@@ -348,7 +456,7 @@ mod tests {
     fn dispatcher_turns_directory_change_into_existing_shell_protocol() {
         let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
         let path = std::path::PathBuf::from("/tmp/tman path");
-        dispatch_action(&mut app, Action::Cd(path));
+        dispatch_action(&mut app, Action::Cd(path), |_, _| Ok(())).unwrap();
         assert_eq!(app.result.as_deref(), Some("x:cd -- '/tmp/tman path'"));
         assert!(app.quit);
     }
