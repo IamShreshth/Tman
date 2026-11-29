@@ -65,6 +65,7 @@ pub struct App {
     ctx_cache: Option<Preview>,
     pub entered: Instant,
     pub quit: bool,
+    pub shell_requested: bool,
     pub result: Option<String>,
     pub state: ListState,
     pub show_hidden: bool,
@@ -77,7 +78,7 @@ impl App {
             show_hidden: cfg.ui.show_hidden, git: git::info(&cwd), start_cwd: cwd.clone(), cwd, cfg,
             mode: Mode::Menu, stack: vec![], items: vec![], filtered: vec![], sel: 0, query: String::new(),
             searching: false, overlay: None, preview: Preview::default(), ctx_cache: None, entered: Instant::now(),
-            quit: false, result: None, state: ListState::default(), hist: None,
+            quit: false, shell_requested: false, result: None, state: ListState::default(), hist: None,
         };
         a.rebuild();
         a
@@ -89,6 +90,13 @@ impl App {
         (self.entered.elapsed().as_secs_f32() / 0.18).min(1.0)
     }
     pub fn animating(&self) -> bool { self.anim() < 1.0 }
+
+    pub fn refresh(&mut self) {
+        self.git = git::info(&self.cwd);
+        self.ctx_cache = None;
+        self.entered = Instant::now();
+        self.rebuild();
+    }
 
     fn rel(&self, p: &Path) -> String {
         let r = p.strip_prefix(&self.cwd).unwrap_or(p);
@@ -485,6 +493,7 @@ impl App {
             KeyCode::Char('p') if ctrl => self.move_sel(-1),
             KeyCode::Char('n') if ctrl => self.move_sel(1),
             KeyCode::Char('u') if ctrl => { self.query.clear(); self.refilter(); }
+            KeyCode::F(2) => self.shell_requested = true,
             KeyCode::Enter => self.activate(false),
             KeyCode::Tab => {
                 let is_path_mode = matches!(self.mode, Mode::Files | Mode::Find);
@@ -598,4 +607,26 @@ fn system_opener() -> Option<&'static str> {
         .into_iter()
         .find(|(bin, _)| std::env::split_paths(&path).any(|d| d.join(bin).is_file()))
         .map(|(_, cmd)| cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_shortcut_requests_shell_without_quitting() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.on_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(app.shell_requested);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn shell_shortcut_works_while_searching() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.goto(Mode::Find);
+        app.on_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE));
+        assert!(app.shell_requested);
+        assert!(app.query.is_empty());
+    }
 }

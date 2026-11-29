@@ -12,6 +12,10 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragr
 use ratatui::{Frame, Terminal};
 use std::fs::OpenOptions;
 use std::io;
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,8 +56,108 @@ pub fn run() -> io::Result<Option<String>> {
                 if k.kind == KeyEventKind::Press { app.on_key(k); }
             }
         }
+        if std::mem::take(&mut app.shell_requested) {
+            run_shell(&app.cwd)?;
+            app.refresh();
+            term.clear()?;
+        }
     }
     Ok(app.result.take())
+}
+
+fn run_shell(cwd: &Path) -> io::Result<()> {
+    let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    let fd = tty.as_raw_fd();
+    let original_group = unsafe { libc::tcgetpgrp(fd) };
+    if original_group == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let stdin = tty.try_clone()?;
+    let stdout = tty.try_clone()?;
+    let stderr = tty.try_clone()?;
+    let mut command = Command::new(shell);
+    command
+        .arg("-i")
+        .current_dir(cwd)
+        .stdin(Stdio::from(stdin))
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr))
+        .process_group(0);
+
+    disable_raw_mode()?;
+    execute!(tty, LeaveAlternateScreen, cursor::Show)?;
+
+    let shell_result = (|| {
+        let mut child = command.spawn()?;
+        let child_group = child.id() as libc::pid_t;
+        if let Err(error) = set_foreground_group(fd, child_group) {
+            let cleanup_error = stop_shell_child(&mut child, fd, original_group);
+            return Err(combine_errors(error, cleanup_error));
+        }
+        let continue_result = unsafe { libc::kill(child_group, libc::SIGCONT) };
+        if continue_result == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                let cleanup_error = stop_shell_child(&mut child, fd, original_group);
+                return Err(combine_errors(error, cleanup_error));
+            }
+        }
+
+        let wait_result = child.wait();
+        let foreground_result = set_foreground_group(fd, original_group);
+        foreground_result?;
+        wait_result?;
+        Ok(())
+    })();
+
+    let raw_mode_result = enable_raw_mode();
+    let screen_result = execute!(tty, EnterAlternateScreen, cursor::Hide);
+    raw_mode_result?;
+    screen_result?;
+    shell_result
+}
+
+fn stop_shell_child(child: &mut Child, fd: RawFd, original_group: libc::pid_t) -> Option<io::Error> {
+    let kill_error = child.kill().err().filter(|e| e.kind() != io::ErrorKind::InvalidInput);
+    let wait_error = child.wait().err();
+    let foreground_error = set_foreground_group(fd, original_group).err();
+    kill_error.or(wait_error).or(foreground_error)
+}
+
+fn combine_errors(error: io::Error, cleanup_error: Option<io::Error>) -> io::Error {
+    match cleanup_error {
+        Some(cleanup_error) => io::Error::new(
+            error.kind(),
+            format!("{error}; shell cleanup also failed: {cleanup_error}"),
+        ),
+        None => error,
+    }
+}
+
+fn set_foreground_group(fd: RawFd, group: libc::pid_t) -> io::Result<()> {
+    let previous_handler = unsafe { libc::signal(libc::SIGTTOU, libc::SIG_IGN) };
+    if previous_handler == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+
+    let set_result = unsafe { libc::tcsetpgrp(fd, group) };
+    let set_error = if set_result == -1 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    let restore_result = unsafe { libc::signal(libc::SIGTTOU, previous_handler) };
+    if restore_result == libc::SIG_ERR {
+        return Err(io::Error::last_os_error());
+    }
+    if let Some(error) = set_error {
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn parse_hex(s: &str) -> Option<Color> {
@@ -221,7 +325,7 @@ fn footer_keys(mode: &Mode, searching: bool, overlay: bool) -> Vec<(&'static str
         return [("Enter", "Confirm"), ("E", "Edit"), ("Esc", "Cancel")].to_vec();
     }
     let mut keys = match mode {
-        Mode::Menu => &[("↑↓", "Move"), ("Enter", "Open"), ("b", "Bookmark dir"), ("Esc", "Close")][..],
+        Mode::Menu => &[("F2", "Shell"), ("↑↓", "Move"), ("Enter", "Open"), ("b", "Bookmark dir"), ("Esc", "Close")][..],
         Mode::Files => &[("b", "Bookmark"), (".", "Hidden"), ("Enter", "cd / open"), ("↑↓", "Move"), ("→", "Enter dir"), ("←", "Parent"), ("Q", "cd & quit"), ("Tab", "Actions"), ("/", "Search"), ("Esc", "Close")][..],
         Mode::Bookmarks => &[("↑↓", "Move"), ("Enter", "Jump / cd"), ("d / x", "Delete pin"), ("←", "Back"), ("Esc", "Close")][..],
         Mode::History => &[("type", "Search"), ("↑↓", "Move"), ("Enter", "Run"), ("Tab", "Edit first"), ("←", "Back"), ("Esc", "Close")][..],
@@ -230,8 +334,13 @@ fn footer_keys(mode: &Mode, searching: bool, overlay: bool) -> Vec<(&'static str
         Mode::Theme => &[("↑↓", "Move"), ("Enter", "Apply & Save"), ("←", "Back"), ("Esc", "Close")][..],
         _ => &[("↑↓", "Move"), ("Enter", "Select"), ("Tab", "Edit first"), ("←", "Back"), ("/", "Search"), ("Esc", "Close")][..],
     }.to_vec();
-    if !searching && !matches!(mode, Mode::Menu) {
-        keys.insert(0, ("m", "Menu"));
+    if !matches!(mode, Mode::Menu) {
+        if searching {
+            keys.insert(0, ("F2", "Shell"));
+        } else {
+            keys.insert(0, ("m", "Menu"));
+            keys.insert(1, ("F2", "Shell"));
+        }
     }
     keys
 }
@@ -239,7 +348,7 @@ fn footer_keys(mode: &Mode, searching: bool, overlay: bool) -> Vec<(&'static str
 fn file_footer(keys: &[(&str, &str)], acc: Color, width: usize) -> Line<'static> {
     if footer_line(keys, acc, 3).width() > width {
         fit_footer(
-            &[("m", "Menu"), ("b", "Bookmark"), (".", "Hidden"), ("Enter", "Open"), ("↑↓", "Move"), ("Esc", "Close")],
+            &[("m", "Menu"), ("b", "Bookmark"), (".", "Hidden"), ("Enter", "Open"), ("↑↓", "Move"), ("F2", "Shell"), ("Esc", "Close")],
             acc,
             width,
         )
@@ -339,12 +448,13 @@ mod tests {
     fn narrow_file_footer_prioritizes_menu_bookmark_hidden_enter_then_movement() {
         let keys = footer_keys(&Mode::Files, false, false);
         let footer = file_footer(&keys, Color::White, 80).to_string();
-        let order = ["m", "b", ".", "Enter", "↑↓", "Esc"];
+        let order = ["m", "b", ".", "Enter", "↑↓", "F2", "Esc"];
         let positions: Vec<usize> = order.iter().map(|key| footer.find(key).unwrap()).collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(footer.contains("Menu"));
         assert!(footer.contains("Bookmark") || footer.contains("Pin"));
         assert!(footer.contains("Hidden") || footer.contains("Dot"));
+        assert!(footer.contains("Shell"));
         assert!(footer.contains("Close"));
     }
 
@@ -352,6 +462,7 @@ mod tests {
     fn submenu_footer_shows_menu_shortcut_unless_searching_or_overlaid() {
         assert_eq!(footer_keys(&Mode::Files, false, false)[0], ("m", "Menu"));
         assert_ne!(footer_keys(&Mode::Files, true, false)[0], ("m", "Menu"));
+        assert_eq!(footer_keys(&Mode::Files, true, false)[0], ("F2", "Shell"));
         assert_eq!(footer_keys(&Mode::Files, false, true)[0], ("Enter", "Confirm"));
     }
 }

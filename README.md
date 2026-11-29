@@ -183,6 +183,7 @@ After installation, type `tman` in a terminal to launch the HUD.
 | `/` | Lists | Filter items with multi-word fuzzy search |
 | `.` | File Browser | Toggle hidden dotfiles |
 | `m` | Submenus | Return to main menu |
+| `F2` | Any View | Switch to an interactive shell; type `exit` to return to Tman |
 | `Esc` | Any View | Clear search / close modal / exit HUD |
 | `Ctrl+C` / `Ctrl+D` | Any View | Terminate overlay |
 
