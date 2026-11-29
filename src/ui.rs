@@ -35,6 +35,17 @@ impl Drop for TermGuard {
 
 /// Draws on /dev/tty so stdout stays free to carry the result back to the shell widget.
 pub fn run() -> io::Result<Option<String>> {
+    run_mode(false)
+}
+
+pub fn run_overlay() -> io::Result<Option<String>> {
+    run_mode(true)
+}
+
+fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
+    if !overlay_mode {
+        validate_persistent_environment()?;
+    }
     let cfg = Config::load();
     let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -51,10 +62,35 @@ pub fn run() -> io::Result<Option<String>> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid shell.toggle_key: {error}")))?;
     let mut session_mode = SessionMode::Nav;
     let mut hud_visible = true;
-    let size = term.size()?;
-    let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
-    let mut shell = ShellPane::new(&app.cwd, shell_rows, shell_cols)?;
+    let mut shell = if overlay_mode {
+        None
+    } else {
+        let size = term.size()?;
+        let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
+        Some(ShellPane::new(&app.cwd, shell_rows, shell_cols)?)
+    };
     loop {
+        if overlay_mode {
+            term.draw(|f| draw_legacy_overlay(f, &mut app))?;
+            if app.quit || stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let wait = if app.anim() < 1.0 {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(250)
+            };
+            if event::poll(wait)? {
+                if let Event::Key(key) = event::read()? {
+                    if key.kind == KeyEventKind::Press {
+                        let action = app.on_key(key);
+                        dispatch_overlay_action(&mut app, action);
+                    }
+                }
+            }
+            continue;
+        }
+        let shell = shell.as_mut().expect("persistent session has a shell");
         let size = term.size()?;
         let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
         shell.resize(shell_rows, shell_cols)?;
@@ -70,6 +106,10 @@ pub fn run() -> io::Result<Option<String>> {
                 ShellEvent::Cwd(cwd) => app.follow_shell_cwd(cwd),
                 ShellEvent::CommandFinished(_status) => app.refresh_after_shell_command(),
             }
+        }
+        if shell.is_exited() {
+            app.quit = true;
+            break;
         }
         if event::poll(Duration::from_millis(1))? {
             let input = event::read()?;
@@ -112,16 +152,16 @@ pub fn run() -> io::Result<Option<String>> {
                     && !app.searching =>
                 {
                     let command = format!("cd -- {}", shell_quote(&app.cwd.to_string_lossy()));
-                    send_to_shell(&mut app, &mut shell, &mut session_mode, &command, true)?;
+                    send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, true)?;
                 }
                 Event::Key(k) if session_mode == SessionMode::Nav && k.kind == KeyEventKind::Press => {
                     let action = app.on_key(k);
                     match action {
                         Action::Run(command) => {
-                            send_to_shell(&mut app, &mut shell, &mut session_mode, &command, true)?;
+                            send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, true)?;
                         }
                         Action::Insert(command) => {
-                            send_to_shell(&mut app, &mut shell, &mut session_mode, &command, false)?;
+                            send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, false)?;
                         }
                         action => dispatch_action(&mut app, action, |cwd, command| {
                             suspend_run(cwd, command, &mut term, &mut tty)
@@ -141,6 +181,25 @@ pub fn run() -> io::Result<Option<String>> {
         }
     }
     Ok(app.result.take())
+}
+
+fn validate_persistent_environment() -> io::Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "persistent sessions currently require macOS and zsh; use --overlay",
+        ));
+    }
+    let shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/zsh".into());
+    if Path::new(&shell).file_name().and_then(|name| name.to_str()) != Some("zsh") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "persistent sessions currently support zsh only; use --overlay",
+        ));
+    }
+    Ok(())
 }
 
 fn send_to_shell(
@@ -186,6 +245,25 @@ fn dispatch_action(
         Action::Quit => app.quit = true,
     }
     Ok(())
+}
+
+fn dispatch_overlay_action(app: &mut App, action: Action) {
+    match action {
+        Action::None => {}
+        Action::Cd(path) => {
+            app.result = Some(format!("x:cd -- {}", shell_quote(&path.to_string_lossy())));
+            app.quit = true;
+        }
+        Action::Run(command) => {
+            app.result = Some(format!("x:{command}"));
+            app.quit = true;
+        }
+        Action::Insert(command) => {
+            app.result = Some(format!("i:{command}"));
+            app.quit = true;
+        }
+        Action::Quit => app.quit = true,
+    }
 }
 
 fn suspend_run(
@@ -379,6 +457,48 @@ pub fn draw(
         rows[2],
     );
     if let Some(ov) = &app.overlay { draw_overlay(f, ov, acc, area); }
+}
+
+fn draw_legacy_overlay(f: &mut Frame, app: &mut App) {
+    let area = f.size();
+    if area.width < 40 || area.height < 10 {
+        f.render_widget(
+            Paragraph::new("terminal too small").style(Style::default().fg(DIM)),
+            area,
+        );
+        return;
+    }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(3), Constraint::Length(1)])
+        .split(area);
+    let acc = accent(app);
+    let mut header = vec![Span::styled(
+        display_path(&app.cwd),
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    if let Some(git) = &app.git {
+        header.push(Span::styled(
+            format!("   ⎇ {}", git.branch),
+            Style::default().fg(Color::Rgb(80, 220, 150)),
+        ));
+        header.push(Span::styled(
+            format!("  +{} ~{} ?{}", git.staged, git.modified, git.untracked),
+            Style::default().fg(DIM),
+        ));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(header)).block(block("tman · OVERLAY".into(), acc)),
+        rows[0],
+    );
+    draw_hud(f, app, rows[1], acc, true);
+    f.render_widget(
+        Paragraph::new(hud_footer(app, acc, rows[2].width)),
+        rows[2],
+    );
+    if let Some(overlay) = &app.overlay {
+        draw_overlay(f, overlay, acc, area);
+    }
 }
 
 fn main_areas(body: Rect, hud_visible: bool) -> (Rect, Option<Rect>) {
@@ -783,6 +903,19 @@ mod tests {
         let path = std::path::PathBuf::from("/tmp/tman path");
         dispatch_action(&mut app, Action::Cd(path), |_, _| Ok(())).unwrap();
         assert_eq!(app.result.as_deref(), Some("x:cd -- '/tmp/tman path'"));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn overlay_dispatcher_preserves_exit_and_run_protocol() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        dispatch_overlay_action(&mut app, Action::Run("git status".into()));
+        assert_eq!(app.result.as_deref(), Some("x:git status"));
+        assert!(app.quit);
+
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        dispatch_overlay_action(&mut app, Action::Insert("git status".into()));
+        assert_eq!(app.result.as_deref(), Some("i:git status"));
         assert!(app.quit);
     }
 

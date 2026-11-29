@@ -57,6 +57,7 @@ impl ShellPane {
         command.cwd(cwd);
         command.env("TERM", "xterm-256color");
         command.env("TERM_PROGRAM", "tman");
+        command.env("TMAN_SESSION", "1");
         command.env_remove("TERM_SESSION_ID");
         if std::env::var_os("COLORTERM").is_some() {
             command.env("COLORTERM", "truecolor");
@@ -390,7 +391,7 @@ mod tests {
     fn pty_parser_receives_interactive_shell_output_and_exit() {
         let mut shell = ShellPane::with_shell(Path::new("/"), 24, 80, "/bin/sh".into()).unwrap();
         shell
-            .write_input(b"printf 'TMAN_PTY_OK\\n'\rexit\r")
+            .write_input(b"printf 'TMAN_PTY_OK\\n'\nprintf 'TMAN_SESSION=%s\\n' \"$TMAN_SESSION\"\rexit\r")
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !shell.is_exited() && Instant::now() < deadline {
@@ -399,6 +400,7 @@ mod tests {
         assert!(shell.is_exited(), "embedded shell did not exit");
         assert_eq!(shell.exit_code(), Some(0));
         assert!(shell.with_screen(|screen| screen.contents().contains("TMAN_PTY_OK")));
+        assert!(shell.with_screen(|screen| screen.contents().contains("TMAN_SESSION=1")));
     }
 
     #[test]
