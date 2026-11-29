@@ -1,6 +1,6 @@
-use crate::app::{App, Mode, Overlay};
+use crate::app::{Action, App, Mode, Overlay};
 use crate::config::Config;
-use crate::fs::display_path;
+use crate::fs::{display_path, shell_quote};
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
@@ -49,11 +49,33 @@ pub fn run() -> io::Result<Option<String>> {
         let wait = if app.animating() { Duration::from_millis(16) } else { Duration::from_millis(250) };
         if event::poll(wait)? {
             if let Event::Key(k) = event::read()? {
-                if k.kind == KeyEventKind::Press { app.on_key(k); }
+                if k.kind == KeyEventKind::Press {
+                    let action = app.on_key(k);
+                    dispatch_action(&mut app, action);
+                }
             }
         }
     }
     Ok(app.result.take())
+}
+
+fn dispatch_action(app: &mut App, action: Action) {
+    match action {
+        Action::None => {}
+        Action::Cd(path) => {
+            app.result = Some(format!("x:cd -- {}", shell_quote(&path.to_string_lossy())));
+            app.quit = true;
+        }
+        Action::Run(command) => {
+            app.result = Some(format!("x:{command}"));
+            app.quit = true;
+        }
+        Action::Insert(command) => {
+            app.result = Some(format!("i:{command}"));
+            app.quit = true;
+        }
+        Action::Quit => app.quit = true,
+    }
 }
 
 fn parse_hex(s: &str) -> Option<Color> {
@@ -308,6 +330,28 @@ fn footer_line(keys: &[(&str, &str)], acc: Color, gap: usize) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatcher_preserves_run_and_insert_shell_results() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        dispatch_action(&mut app, Action::Run("git status".into()));
+        assert_eq!(app.result.as_deref(), Some("x:git status"));
+        assert!(app.quit);
+
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        dispatch_action(&mut app, Action::Insert("git status".into()));
+        assert_eq!(app.result.as_deref(), Some("i:git status"));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn dispatcher_turns_directory_change_into_existing_shell_protocol() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        let path = std::path::PathBuf::from("/tmp/tman path");
+        dispatch_action(&mut app, Action::Cd(path));
+        assert_eq!(app.result.as_deref(), Some("x:cd -- '/tmp/tman path'"));
+        assert!(app.quit);
+    }
 
     #[test]
     fn footer_compacts_spacing_and_labels_to_fit() {
