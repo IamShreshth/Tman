@@ -7,6 +7,7 @@ mod history;
 mod init;
 mod run;
 mod safety;
+mod shell;
 mod sys;
 mod ui;
 

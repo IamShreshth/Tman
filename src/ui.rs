@@ -1,6 +1,7 @@
 use crate::app::{Action, App, Mode, Overlay};
 use crate::config::Config;
 use crate::fs::{display_path, shell_quote};
+use crate::shell::ShellPane;
 use crossterm::event::{self, Event, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
@@ -45,18 +46,34 @@ pub fn run() -> io::Result<Option<String>> {
     execute!(tty, EnterAlternateScreen, cursor::Hide)?;
     let mut term = Terminal::new(CrosstermBackend::new(tty.try_clone()?))?;
     let mut app = App::new(cfg, std::env::current_dir()?);
+    let size = term.size()?;
+    let (shell_rows, shell_cols) = shell_size(size.width, size.height, app.cfg.ui.preview);
+    let mut shell = ShellPane::new(&app.cwd, shell_rows, shell_cols)?;
     loop {
-        term.draw(|f| draw(f, &mut app))?;
+        let size = term.size()?;
+        let (shell_rows, shell_cols) = shell_size(size.width, size.height, app.cfg.ui.preview);
+        shell.resize(shell_rows, shell_cols)?;
+        term.draw(|f| draw(f, &mut app, &shell))?;
         if app.quit || stop.load(Ordering::Relaxed) { break; }
-        let wait = if app.animating() { Duration::from_millis(16) } else { Duration::from_millis(250) };
-        if event::poll(wait)? {
-            if let Event::Key(k) = event::read()? {
-                if k.kind == KeyEventKind::Press {
+        let wait = if shell.is_exited() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(16)
+        };
+        shell.wait_for_output(wait)?;
+        if event::poll(Duration::ZERO)? {
+            match event::read()? {
+                Event::Key(k) if k.kind == KeyEventKind::Press => {
                     let action = app.on_key(k);
                     dispatch_action(&mut app, action, |cwd, command| {
                         suspend_run(cwd, command, &mut term, &mut tty)
                     })?;
                 }
+                Event::Resize(width, height) => {
+                    let (rows, cols) = shell_size(width, height, app.cfg.ui.preview);
+                    shell.resize(rows, cols)?;
+                }
+                _ => {}
             }
         }
     }
@@ -220,7 +237,7 @@ fn block<'a>(title: String, c: Color) -> Block<'a> {
         .border_style(Style::default().fg(c)).title(Span::styled(format!(" {title} "), Style::default().fg(c).add_modifier(Modifier::BOLD)))
 }
 
-pub fn draw(f: &mut Frame, app: &mut App) {
+pub fn draw(f: &mut Frame, app: &mut App, shell: &ShellPane) {
     let area = f.size();
     let acc = accent(app);
     if area.width < 40 || area.height < 10 {
@@ -248,13 +265,103 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         .constraints([Constraint::Percentage(100 - right_pct), Constraint::Percentage(right_pct)]).split(rows[1]);
     draw_list(f, app, cols[0], acc);
     if right_pct > 8 {
-        let title = if app.mode == Mode::Menu { "MISSION CONTROL".to_string() } else { format!("PREVIEW  {}", app.preview.title.chars().take(40).collect::<String>()) };
-        let lines: Vec<Line> = app.preview.lines.iter().map(|l| style_preview_line(l, acc)).collect();
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block(title, DIM)), cols[1]);
+        if cols[1].height >= 12 {
+            let panes = Layout::default().direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(60), Constraint::Percentage(40)]).split(cols[1]);
+            let title = if app.mode == Mode::Menu {
+                "MISSION CONTROL".to_string()
+            } else {
+                format!("PREVIEW  {}", app.preview.title.chars().take(40).collect::<String>())
+            };
+            let lines: Vec<Line> = app.preview.lines.iter().map(|l| style_preview_line(l, acc)).collect();
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block(title, DIM)), panes[0]);
+            draw_shell(f, shell, panes[1], acc);
+        } else {
+            let title = if app.mode == Mode::Menu {
+                "MISSION CONTROL".to_string()
+            } else {
+                format!("PREVIEW  {}", app.preview.title.chars().take(40).collect::<String>())
+            };
+            let lines: Vec<Line> = app.preview.lines.iter().map(|l| style_preview_line(l, acc)).collect();
+            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block(title, DIM)), cols[1]);
+        }
     }
 
     f.render_widget(Paragraph::new(footer(app, acc, rows[2].width)), rows[2]);
     if let Some(ov) = &app.overlay { draw_overlay(f, ov, acc, area); }
+}
+
+fn draw_shell(f: &mut Frame, shell: &ShellPane, area: Rect, accent: Color) {
+    let title = shell.exit_code().map_or_else(
+        || "SHELL".to_string(),
+        |code| format!("SHELL EXITED ({code})"),
+    );
+    let panel = block(title, accent);
+    let inner = panel.inner(area);
+    f.render_widget(panel, area);
+    let cursor = shell.with_screen(|screen| {
+        let (rows, cols) = screen.size();
+        let buffer = f.buffer_mut();
+        for row in 0..rows.min(inner.height) {
+            for col in 0..cols.min(inner.width) {
+                let Some(cell) = screen.cell(row, col) else { continue };
+                let (mut fg, mut bg) = (vt_color(cell.fgcolor()), vt_color(cell.bgcolor()));
+                if cell.inverse() {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                let mut style = Style::default().fg(fg).bg(bg);
+                if cell.bold() { style = style.add_modifier(Modifier::BOLD); }
+                if cell.dim() { style = style.add_modifier(Modifier::DIM); }
+                if cell.italic() { style = style.add_modifier(Modifier::ITALIC); }
+                if cell.underline() { style = style.add_modifier(Modifier::UNDERLINED); }
+                let x = inner.x + col;
+                let y = inner.y + row;
+                buffer.set_style(Rect { x, y, width: 1, height: 1 }, style);
+                if !cell.is_wide_continuation() && !cell.contents().is_empty() {
+                    buffer.set_stringn(x, y, cell.contents(), inner.right().saturating_sub(x) as usize, style);
+                }
+            }
+        }
+        if screen.hide_cursor() {
+            None
+        } else {
+            let (row, col) = screen.cursor_position();
+            (row < inner.height && col < inner.width).then_some((inner.x + col, inner.y + row))
+        }
+    });
+    if let Some((x, y)) = cursor {
+        f.set_cursor(x, y);
+    }
+}
+
+fn vt_color(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(index) => Color::Indexed(index),
+        vt100::Color::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+    }
+}
+
+fn shell_size(width: u16, height: u16, preview: bool) -> (u16, u16) {
+    let area = Rect::new(0, 0, width, height);
+    if width < 40 || height < 10 {
+        return (height.max(1), width.max(1));
+    }
+    let rows = Layout::default().direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(3), Constraint::Length(1)]).split(area);
+    let right_pct = if preview && width >= 70 { 45 } else { 0 };
+    if right_pct == 0 {
+        return (height.saturating_sub(4).max(1), width.max(1));
+    }
+    let cols = Layout::default().direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(100 - right_pct), Constraint::Percentage(right_pct)]).split(rows[1]);
+    if cols[1].height < 12 {
+        return (height.saturating_sub(4).max(1), width.max(1));
+    }
+    let panes = Layout::default().direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)]).split(cols[1]);
+    let inner = block("SHELL".into(), Color::Reset).inner(panes[1]);
+    (inner.height.max(1), inner.width.max(1))
 }
 
 fn style_preview_line(l: &str, acc: Color) -> Line<'static> {

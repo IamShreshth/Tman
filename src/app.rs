@@ -98,8 +98,6 @@ impl App {
         if !self.cfg.ui.animations { return 1.0; }
         (self.entered.elapsed().as_secs_f32() / 0.18).min(1.0)
     }
-    pub fn animating(&self) -> bool { self.anim() < 1.0 }
-
     fn rel(&self, p: &Path) -> String {
         let r = p.strip_prefix(&self.cwd).unwrap_or(p);
         tfs::shell_quote(&if r.as_os_str().is_empty() { ".".into() } else { r.to_string_lossy().into_owned() })
