@@ -1037,7 +1037,9 @@ fn footer(
         return Line::from(vec![
             Span::raw(" "),
             Span::styled(toggle_key.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)),
-            Span::styled(" focus · h show HUD", Style::default().fg(DIM)),
+            Span::styled(" focus · ", Style::default().fg(DIM)),
+            Span::styled("h", Style::default().fg(acc).add_modifier(Modifier::BOLD)),
+            Span::styled(" Hide/show the HUD panel", Style::default().fg(DIM)),
         ]);
     }
     if session_mode == SessionMode::Shell {
@@ -1048,10 +1050,22 @@ fn footer(
         ]);
     }
 
-    let extra_hint = format!("  {toggle_key} Switch");
+    let extra_hint = if app.overlay.is_none() && !app.searching {
+        format!("  {toggle_key} Switch · h Hide/show the HUD panel")
+    } else {
+        format!("  {toggle_key} Switch")
+    };
     let available_width = width.saturating_sub(UnicodeWidthStr::width(extra_hint.as_str()) as u16);
     let mut line = hud_footer(app, acc, available_width);
-    line.spans.push(Span::styled(extra_hint, Style::default().fg(DIM)));
+    if app.overlay.is_none() && !app.searching {
+        line.spans.push(Span::raw("  "));
+        line.spans.push(Span::styled(toggle_key.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)));
+        line.spans.push(Span::styled(" Switch · ", Style::default().fg(DIM)));
+        line.spans.push(Span::styled("h", Style::default().fg(acc).add_modifier(Modifier::BOLD)));
+        line.spans.push(Span::styled(" Hide/show the HUD panel", Style::default().fg(DIM)));
+    } else {
+        line.spans.push(Span::styled(extra_hint, Style::default().fg(DIM)));
+    }
     line
 }
 
@@ -1209,12 +1223,15 @@ mod tests {
         assert!(footer(&app, Color::White, 100, SessionMode::Nav, true)
             .to_string()
             .contains("Switch"));
+        assert!(footer(&app, Color::White, 100, SessionMode::Nav, true)
+            .to_string()
+            .contains("Hide/show the HUD panel"));
         assert!(footer(&app, Color::White, 100, SessionMode::Shell, true)
             .to_string()
             .contains("keys go to shell"));
         assert!(footer(&app, Color::White, 100, SessionMode::Shell, false)
             .to_string()
-            .contains("h show HUD"));
+            .contains("Hide/show the HUD panel"));
     }
 
     #[test]
