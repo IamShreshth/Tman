@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 enum ReaderEvent {
     Updated,
@@ -33,6 +33,7 @@ pub struct ShellPane {
     cwd: PathBuf,
     exited: Option<u32>,
     reader_closed: bool,
+    reader_closed_at: Option<Instant>,
     prompt_ready: bool,
 }
 
@@ -60,20 +61,29 @@ impl ShellPane {
         command.env("TERM_PROGRAM", "tman");
         command.env("TMAN_SESSION", "1");
         command.env_remove("TERM_SESSION_ID");
-        if std::env::var_os("COLORTERM").is_some() {
+        if supports_truecolor() {
             command.env("COLORTERM", "truecolor");
         } else {
             command.env_remove("COLORTERM");
         }
-        let child = pair.slave.spawn_command(command).map_err(other_error)?;
         let reader = pair.master.try_clone_reader().map_err(other_error)?;
         let writer = pair.master.take_writer().map_err(other_error)?;
+        let child = pair.slave.spawn_command(command).map_err(other_error)?;
         let parser = Arc::new(Mutex::new(vt100::Parser::new(size.rows, size.cols, 10_000)));
         let (sender, reader_events) = mpsc::channel();
         let reader_parser = Arc::clone(&parser);
-        let reader_thread = thread::spawn(move || {
-            read_pty(reader, reader_parser, sender);
-        });
+        let reader_thread = match thread::Builder::new()
+            .name("tman-pty-reader".into())
+            .spawn(move || read_pty(reader, reader_parser, sender))
+        {
+            Ok(thread) => thread,
+            Err(error) => {
+                let mut child = child;
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
 
         Ok(Self {
             parser,
@@ -86,6 +96,7 @@ impl ShellPane {
             cwd: cwd.to_path_buf(),
             exited: None,
             reader_closed: false,
+            reader_closed_at: None,
             prompt_ready: false,
         })
     }
@@ -128,6 +139,16 @@ impl ShellPane {
                 self.exited = Some(status.exit_code());
             }
         }
+        if self.exited.is_none()
+            && self
+                .reader_closed_at
+                .is_some_and(|closed_at| closed_at.elapsed() >= Duration::from_secs(1))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "PTY reader closed while the embedded shell was still running",
+            ));
+        }
         if self.exited.is_none() {
             if let Some(error) = reader_error {
                 return Err(io::Error::new(io::ErrorKind::Other, error));
@@ -143,7 +164,10 @@ impl ShellPane {
     ) -> Option<String> {
         match event {
             ReaderEvent::Updated => {}
-            ReaderEvent::Closed => self.reader_closed = true,
+            ReaderEvent::Closed => {
+                self.reader_closed = true;
+                self.reader_closed_at.get_or_insert_with(Instant::now);
+            }
             ReaderEvent::Failed(error) => return Some(error),
             ReaderEvent::Cwd(path) if path.is_dir() => {
                 self.cwd = path.clone();
@@ -288,12 +312,29 @@ fn read_pty(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if is_closed_pty_error(&error) => {
+                let _ = sender.send(ReaderEvent::Closed);
+                return;
+            }
             Err(error) => {
                 let _ = sender.send(ReaderEvent::Failed(error.to_string()));
                 return;
             }
         }
     }
+}
+
+pub fn supports_truecolor() -> bool {
+    std::env::var("COLORTERM")
+        .map(|value| matches!(value.to_ascii_lowercase().as_str(), "truecolor" | "24bit"))
+        .unwrap_or(false)
+}
+
+fn is_closed_pty_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset
+    ) || error.raw_os_error() == Some(libc::EIO)
 }
 
 const MAX_OSC_LENGTH: usize = 4096;
@@ -438,6 +479,25 @@ fn other_error(error: impl std::fmt::Display) -> io::Error {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn recognizes_closed_pty_error_signals() {
+        assert!(is_closed_pty_error(&io::Error::from(
+            io::ErrorKind::BrokenPipe
+        )));
+        assert!(is_closed_pty_error(&io::Error::from_raw_os_error(libc::EIO)));
+        assert!(!is_closed_pty_error(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+    }
+
+    #[test]
+    fn dropping_active_shell_reaps_child_without_waiting_on_the_reader() {
+        let started = Instant::now();
+        let shell = ShellPane::with_shell(Path::new("/"), 24, 80, "/bin/sh".into()).unwrap();
+        drop(shell);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn pty_parser_receives_interactive_shell_output_and_exit() {

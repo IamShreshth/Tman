@@ -24,6 +24,7 @@ impl ToggleKey {
             let flag = match *modifier {
                 "ctrl" | "control" => KeyModifiers::CONTROL,
                 "alt" | "option" => KeyModifiers::ALT,
+                "shift" => KeyModifiers::SHIFT,
                 other => return Err(format!("unsupported modifier '{other}'")),
             };
             if flags.contains(flag) {
@@ -38,7 +39,14 @@ impl ToggleKey {
             "escape" | "esc" => KeyCode::Esc,
             "enter" | "return" => KeyCode::Enter,
             "tab" => KeyCode::Tab,
-            key if key.len() == 1 => KeyCode::Char(key.chars().next().unwrap()),
+            key if key.len() == 1 => {
+                let character = key.chars().next().unwrap();
+                KeyCode::Char(if flags.contains(KeyModifiers::SHIFT) {
+                    character.to_ascii_uppercase()
+                } else {
+                    character
+                })
+            }
             key if key.starts_with('f') => {
                 let number = key[1..]
                     .parse::<u8>()
@@ -234,13 +242,15 @@ mod tests {
 
     #[test]
     fn parses_and_matches_default_toggle_key() {
-        let toggle = ToggleKey::parse("ctrl+backslash").unwrap();
-        // Crossterm represents the Ctrl+\\ byte (0x1c) as Ctrl+4.
-        assert!(toggle.matches(key(KeyCode::Char('4'), KeyModifiers::CONTROL)));
-        assert!(!toggle.matches(key(KeyCode::Char('\\'), KeyModifiers::NONE)));
+        let toggle = ToggleKey::parse("shift+s").unwrap();
+        assert!(toggle.matches(key(KeyCode::Char('S'), KeyModifiers::SHIFT)));
+        assert!(!toggle.matches(key(KeyCode::Char('s'), KeyModifiers::NONE)));
 
         let custom = ToggleKey::parse("alt+space").unwrap();
         assert!(custom.matches(key(KeyCode::Char(' '), KeyModifiers::ALT)));
+
+        let control_backslash = ToggleKey::parse("ctrl+backslash").unwrap();
+        assert!(control_backslash.matches(key(KeyCode::Char('4'), KeyModifiers::CONTROL)));
     }
 
     #[test]

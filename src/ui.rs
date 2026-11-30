@@ -19,7 +19,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs::File, path::Path, process::{Command, Stdio}};
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
@@ -29,11 +29,25 @@ use unicode_width::UnicodeWidthStr;
 struct TermGuard;
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        if let Ok(mut tty) = OpenOptions::new().write(true).open("/dev/tty") {
-            let _ = execute!(tty, DisableMouseCapture, LeaveAlternateScreen, cursor::Show);
-        }
+        restore_terminal();
     }
+}
+
+
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    if let Ok(mut tty) = OpenOptions::new().write(true).open("/dev/tty") {
+        let _ = execute!(tty, DisableMouseCapture, LeaveAlternateScreen, cursor::Show);
+    }
+}
+
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        previous(info);
+    }));
 }
 
 /// Draws on /dev/tty so stdout stays free to carry the result back to the shell widget.
@@ -56,6 +70,7 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT, signal_hook::consts::SIGHUP] {
         let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
     }
+    install_panic_hook();
     enable_raw_mode()?;
     let _guard = TermGuard;
     execute!(tty, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
@@ -75,6 +90,7 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
     let mut active_tab = 0usize;
     let mut copy_mode = None;
     loop {
+        let frame_started = Instant::now();
         if overlay_mode {
             term.draw(|f| draw_legacy_overlay(f, &mut app))?;
             if app.quit || stop.load(Ordering::Relaxed) {
@@ -178,6 +194,7 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                         SessionMode::Shell => SessionMode::Nav,
                     };
                 }
+
                 Event::Key(k) if copy_mode.is_some() && k.kind == KeyEventKind::Press => {
                     let mut selection = copy_mode.unwrap();
                     let rows = shell.with_screen(|screen| screen.size().0);
@@ -353,6 +370,10 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
         }
         if app.quit {
             break;
+        }
+        let remaining = Duration::from_millis(16).saturating_sub(frame_started.elapsed());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
         }
     }
     Ok(app.result.take())
@@ -801,13 +822,17 @@ fn draw_shell(
     let panel = block(title, if focused { accent } else { DIM });
     let inner = panel.inner(area);
     f.render_widget(panel, area);
+    let truecolor = crate::shell::supports_truecolor();
     let cursor = shell.with_screen(|screen| {
         let (rows, cols) = screen.size();
         let buffer = f.buffer_mut();
         for row in 0..rows.min(inner.height) {
             for col in 0..cols.min(inner.width) {
                 let Some(cell) = screen.cell(row, col) else { continue };
-                let (mut fg, mut bg) = (vt_color(cell.fgcolor()), vt_color(cell.bgcolor()));
+                let (mut fg, mut bg) = (
+                    vt_color(cell.fgcolor(), truecolor),
+                    vt_color(cell.bgcolor(), truecolor),
+                );
                 if cell.inverse() {
                     std::mem::swap(&mut fg, &mut bg);
                 }
@@ -845,18 +870,24 @@ fn draw_shell(
     }
 }
 
-fn vt_color(color: vt100::Color) -> Color {
+fn vt_color(color: vt100::Color, truecolor: bool) -> Color {
     match color {
         vt100::Color::Default => Color::Reset,
         vt100::Color::Idx(index) => Color::Indexed(index),
-        vt100::Color::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+        vt100::Color::Rgb(red, green, blue) if truecolor => Color::Rgb(red, green, blue),
+        vt100::Color::Rgb(red, green, blue) => {
+            let red = (u16::from(red) * 5 + 127) / 255;
+            let green = (u16::from(green) * 5 + 127) / 255;
+            let blue = (u16::from(blue) * 5 + 127) / 255;
+            Color::Indexed((16 + 36 * red + 6 * green + blue) as u8)
+        }
     }
 }
 
 fn shell_size(width: u16, height: u16, hud_visible: bool) -> (u16, u16) {
     let area = Rect::new(0, 0, width, height);
     if width < 40 || height < 10 {
-        return (height.max(1), width.max(1));
+        return (height.max(5), width.max(20));
     }
     let rows = Layout::default().direction(Direction::Vertical)
         .constraints([
@@ -1017,11 +1048,7 @@ fn footer(
         ]);
     }
 
-    let extra_hint = if app.overlay.is_none() && !app.searching {
-        format!("  {toggle_key} Shell · C cd · v copy · h Hide · ^T new · ^W close · ^←/→ tabs")
-    } else {
-        format!("  {toggle_key} Shell")
-    };
+    let extra_hint = format!("  {toggle_key} Switch");
     let available_width = width.saturating_sub(UnicodeWidthStr::width(extra_hint.as_str()) as u16);
     let mut line = hud_footer(app, acc, available_width);
     line.spans.push(Span::styled(extra_hint, Style::default().fg(DIM)));
@@ -1143,6 +1170,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_rgb_colors_fall_back_to_xterm_256_palette() {
+        assert_eq!(
+            vt_color(vt100::Color::Rgb(255, 0, 0), false),
+            Color::Indexed(196)
+        );
+        assert_eq!(
+            vt_color(vt100::Color::Rgb(255, 0, 0), true),
+            Color::Rgb(255, 0, 0)
+        );
+    }
+
+    #[test]
+    fn undersized_terminals_keep_the_virtual_shell_size_safe() {
+        assert_eq!(shell_size(1, 1, false), (5, 20));
+    }
+
+
+    #[test]
     fn shell_gets_the_primary_area_and_expands_when_hud_is_hidden() {
         let wide = Rect::new(0, 0, 120, 40);
         let (wide_shell, wide_hud) = main_areas(wide, true);
@@ -1163,7 +1208,7 @@ mod tests {
         let app = App::new(Config::default(), std::env::current_dir().unwrap());
         assert!(footer(&app, Color::White, 100, SessionMode::Nav, true)
             .to_string()
-            .contains("h Hide"));
+            .contains("Switch"));
         assert!(footer(&app, Color::White, 100, SessionMode::Shell, true)
             .to_string()
             .contains("keys go to shell"));
