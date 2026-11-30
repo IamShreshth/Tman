@@ -27,12 +27,12 @@ impl Mode {
     pub fn auto_search(&self) -> bool { matches!(self, Mode::History | Mode::Find) }
 }
 
-/// What selecting an action does. UI never knows about git/files/etc: it only sees Actions.
+/// What selecting a menu item does. UI never knows about git/files/etc: it only sees items.
 #[derive(Clone, Debug)]
 pub enum Outcome { Emit(Cmd), Goto(Mode), Theme(String), ToggleBookmark(PathBuf) }
 
 #[derive(Clone, Debug)]
-pub struct Action {
+pub struct Item {
     pub name: String,
     pub desc: String,
     pub icon: &'static str,
@@ -40,8 +40,17 @@ pub struct Action {
     pub path: Option<PathBuf>,
     pub is_dir: bool,
 }
-fn act(name: &str, desc: &str, icon: &'static str, out: Outcome) -> Action {
-    Action { name: name.into(), desc: desc.into(), icon, out, path: None, is_dir: false }
+fn act(name: &str, desc: &str, icon: &'static str, out: Outcome) -> Item {
+    Item { name: name.into(), desc: desc.into(), icon, out, path: None, is_dir: false }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    None,
+    Cd(PathBuf),
+    Run(String),
+    Insert(String),
+    Quit,
 }
 
 pub enum Overlay { Danger(Cmd, &'static str), Preview(Cmd) }
@@ -55,7 +64,7 @@ pub struct App {
     pub git: Option<git::GitInfo>,
     pub mode: Mode,
     stack: Vec<Mode>,
-    pub items: Vec<Action>,
+    pub items: Vec<Item>,
     pub filtered: Vec<usize>,
     pub sel: usize,
     pub query: String,
@@ -66,6 +75,8 @@ pub struct App {
     pub entered: Instant,
     pub quit: bool,
     pub result: Option<String>,
+    pub notice: Option<String>,
+    requested_action: Option<Action>,
     pub state: ListState,
     pub show_hidden: bool,
     hist: Option<Vec<String>>,
@@ -77,26 +88,23 @@ impl App {
             show_hidden: cfg.ui.show_hidden, git: git::info(&cwd), start_cwd: cwd.clone(), cwd, cfg,
             mode: Mode::Menu, stack: vec![], items: vec![], filtered: vec![], sel: 0, query: String::new(),
             searching: false, overlay: None, preview: Preview::default(), ctx_cache: None, entered: Instant::now(),
-            quit: false, result: None, state: ListState::default(), hist: None,
+            quit: false, result: None, notice: None, requested_action: None, state: ListState::default(), hist: None,
         };
         a.rebuild();
         a
     }
 
-    /// 0.0..=1.0 progress of the context-panel slide-in (always 1.0 when animations are off).
     pub fn anim(&self) -> f32 {
         if !self.cfg.ui.animations { return 1.0; }
         (self.entered.elapsed().as_secs_f32() / 0.18).min(1.0)
     }
-    pub fn animating(&self) -> bool { self.anim() < 1.0 }
-
     fn rel(&self, p: &Path) -> String {
         let r = p.strip_prefix(&self.cwd).unwrap_or(p);
         tfs::shell_quote(&if r.as_os_str().is_empty() { ".".into() } else { r.to_string_lossy().into_owned() })
     }
 
     // ---------- item providers ----------
-    fn build(&mut self) -> Vec<Action> {
+    fn build(&mut self) -> Vec<Item> {
         let editor = self.cfg.editor();
         match self.mode.clone() {
             Mode::Menu => vec![
@@ -110,17 +118,17 @@ impl App {
                 act("Theme", "Choose an accent color theme", "#", Outcome::Goto(Mode::Theme)),
             ],
             Mode::Bookmarks => {
-                let mut v: Vec<Action> = self.cfg.bookmarks.iter().map(|b| {
+                let mut v: Vec<Item> = self.cfg.bookmarks.iter().map(|b| {
                     let p = PathBuf::from(b);
                     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| b.clone());
                     let cmd = format!("cd -- {}", tfs::shell_quote(b));
-                    Action { path: Some(p), is_dir: true, ..act(&name, b, "*", Outcome::Emit(Cmd::run(cmd))) }
+                    Item { path: Some(p), is_dir: true, ..act(&name, b, "*", Outcome::Emit(Cmd::run(cmd))) }
                 }).collect();
                 for r in self.cfg.recent_dirs() {
                     let p = PathBuf::from(&r);
                     let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| r.clone());
                     let cmd = format!("cd -- {}", tfs::shell_quote(&r));
-                    v.push(Action { path: Some(p), is_dir: true, ..act(&name, &r, "↺", Outcome::Emit(Cmd::run(cmd))) });
+                    v.push(Item { path: Some(p), is_dir: true, ..act(&name, &r, "↺", Outcome::Emit(Cmd::run(cmd))) });
                 }
                 v
             },
@@ -168,7 +176,7 @@ impl App {
             }
             Mode::GitFiles => git::changed_files(&self.cwd).into_iter().map(|(st, p)| {
                 let name = format!("{:<2} {}", st.trim(), p.strip_prefix(&self.cwd).unwrap_or(&p).display());
-                Action { path: Some(p.clone()), out: Outcome::Goto(Mode::Actions(p)), ..act(&name, &st, "·", Outcome::Goto(Mode::Menu)) }
+                Item { path: Some(p.clone()), out: Outcome::Goto(Mode::Actions(p)), ..act(&name, &st, "·", Outcome::Goto(Mode::Menu)) }
             }).collect(),
             Mode::GitBranches => git::branches(&self.cwd).into_iter().map(|(b, subj)| {
                 let target = b.strip_prefix("origin/").unwrap_or(&b);
@@ -225,7 +233,7 @@ impl App {
         }
     }
 
-    fn path_action(&self, name: String, path: PathBuf, is_dir: bool, editor: &str) -> Action {
+    fn path_action(&self, name: String, path: PathBuf, is_dir: bool, editor: &str) -> Item {
         let q = self.rel(&path);
         let cmd = if is_dir { format!("cd -- {}", tfs::shell_quote(&path.to_string_lossy())) } else { format!("{editor} {q}") };
         let shown = if is_dir && !name.ends_with('/') { format!("{name}/") } else { name };
@@ -234,7 +242,7 @@ impl App {
         } else {
             "·"
         };
-        Action { path: Some(path), is_dir, ..act(&shown, "", icon, Outcome::Emit(Cmd::run(cmd))) }
+        Item { path: Some(path), is_dir, ..act(&shown, "", icon, Outcome::Emit(Cmd::run(cmd))) }
     }
 
     // ---------- state helpers ----------
@@ -277,7 +285,7 @@ impl App {
     }
     fn back(&mut self) {
         match self.mode {
-            Mode::Menu => self.quit = true,
+            Mode::Menu => self.request_action(Action::Quit),
             _ => { self.mode = self.stack.pop().unwrap_or(Mode::Menu); self.enter_mode(); }
         }
     }
@@ -291,6 +299,20 @@ impl App {
             let pos = self.filtered.iter().position(|&i| self.items[i].path.as_deref() == Some(s.as_path()));
             if let Some(pos) = pos { self.sel = pos; self.update_preview(); }
         }
+    }
+    pub fn follow_shell_cwd(&mut self, cwd: PathBuf) {
+        if !cwd.is_absolute() || !cwd.is_dir() || cwd == self.cwd {
+            return;
+        }
+        self.cwd = cwd;
+        self.git = git::info(&self.cwd);
+        self.ctx_cache = None;
+        self.rebuild();
+    }
+    pub fn refresh_after_shell_command(&mut self) {
+        self.git = git::info(&self.cwd);
+        self.ctx_cache = None;
+        self.rebuild();
     }
     fn move_sel(&mut self, d: isize) {
         if self.filtered.is_empty() { return; }
@@ -444,8 +466,14 @@ impl App {
         if c.preview { self.overlay = Some(Overlay::Preview(c)); } else { self.finish(c); }
     }
     fn finish(&mut self, c: Cmd) {
-        self.result = Some(format!("{}:{}", if c.exec { 'x' } else { 'i' }, c.text));
-        self.quit = true;
+        self.request_action(if c.exec {
+            Action::Run(c.text)
+        } else {
+            Action::Insert(c.text)
+        });
+    }
+    fn request_action(&mut self, action: Action) {
+        self.requested_action = Some(action);
     }
     fn activate(&mut self, edit: bool) {
         let Some(i) = self.current() else { return };
@@ -466,15 +494,22 @@ impl App {
     }
 
     // ---------- input ----------
-    pub fn on_key(&mut self, k: KeyEvent) {
+    pub fn on_key(&mut self, k: KeyEvent) -> Action {
+        self.requested_action = None;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('d')) { self.quit = true; return; }
-        if let Some(ov) = self.overlay.take() { self.on_overlay_key(ov, k); return; }
+        if ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('d')) {
+            self.request_action(Action::Quit);
+            return self.take_action();
+        }
+        if let Some(ov) = self.overlay.take() {
+            self.on_overlay_key(ov, k);
+            return self.take_action();
+        }
         match k.code {
             KeyCode::Esc => {
                 if !self.query.is_empty() { self.query.clear(); self.refilter(); }
                 else if self.searching && !self.mode.auto_search() { self.searching = false; }
-                else { self.quit = true; }
+                else { self.request_action(Action::Quit); }
             }
             KeyCode::Up => self.move_sel(-1),
             KeyCode::Down => self.move_sel(1),
@@ -505,12 +540,12 @@ impl App {
             },
             KeyCode::Char(c) if !ctrl && self.searching => { self.query.push(c); self.refilter(); }
             KeyCode::Char('/') if self.mode != Mode::Menu => self.searching = true,
-            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Char('q') => self.request_action(Action::Quit),
             KeyCode::Char('Q') if !self.searching => {
                 if self.cwd != self.start_cwd {
-                    self.finish(Cmd::run(format!("cd -- {}", tfs::shell_quote(&self.cwd.to_string_lossy()))));
+                    self.request_action(Action::Cd(self.cwd.clone()));
                 } else {
-                    self.quit = true;
+                    self.request_action(Action::Quit);
                 }
             }
             KeyCode::Char('m') => { self.stack.clear(); self.mode = Mode::Menu; self.enter_mode(); }
@@ -534,7 +569,7 @@ impl App {
                                 if p.is_dir() {
                                     self.cfg.toggle_bookmark(p.to_string_lossy().to_string());
                                     self.rebuild();
-                                    return;
+                                    return self.take_action();
                                 }
                             }
                         }
@@ -567,6 +602,10 @@ impl App {
             KeyCode::Char('.') if self.mode == Mode::Files => { self.show_hidden = !self.show_hidden; self.rebuild(); }
             _ => {}
         }
+        self.take_action()
+    }
+    fn take_action(&mut self) -> Action {
+        self.requested_action.take().unwrap_or(Action::None)
     }
     fn parent(&mut self) {
         if let Some(p) = self.cwd.parent().map(|p| p.to_path_buf()) {
@@ -598,4 +637,42 @@ fn system_opener() -> Option<&'static str> {
         .into_iter()
         .find(|(bin, _)| std::env::split_paths(&path).any(|d| d.join(bin).is_file()))
         .map(|(_, cmd)| cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_handler_returns_quit_action_without_exiting_app() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        let action = app.on_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(action, Action::Quit);
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn finishing_command_returns_run_action_without_exiting_app() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.finish(Cmd::run("git status"));
+        assert_eq!(app.take_action(), Action::Run("git status".into()));
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn shell_cwd_refreshes_hud_context_and_ignores_missing_directories() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        let cwd = std::env::temp_dir();
+        app.follow_shell_cwd(cwd.clone());
+        assert_eq!(app.cwd, cwd);
+        assert!(app
+            .preview
+            .lines
+            .iter()
+            .any(|line| line.contains(&tfs::display_path(&cwd))));
+
+        app.refresh_after_shell_command();
+        app.follow_shell_cwd(cwd.join("missing-tman-test-directory"));
+        assert_eq!(app.cwd, cwd);
+    }
 }

@@ -1,7 +1,12 @@
-use crate::app::{App, Mode, Overlay};
+use crate::app::{Action, App, Mode, Overlay};
 use crate::config::Config;
-use crate::fs::display_path;
-use crossterm::event::{self, Event, KeyEventKind};
+use crate::fs::{display_path, shell_quote};
+use crate::key::{encode_key, encode_mouse, encode_paste, SessionMode, ToggleKey};
+use crate::shell::{ShellEvent, ShellPane};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    MouseEvent, MouseEventKind,
+};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{cursor, execute};
 use ratatui::backend::CrosstermBackend;
@@ -11,49 +16,537 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use std::{fs::File, path::Path, process::{Command, Stdio}};
+use std::os::unix::process::CommandExt;
+use std::os::unix::process::ExitStatusExt;
 use unicode_width::UnicodeWidthStr;
 
 /// Restores the terminal on every exit path: normal return, `?` error, panic unwind.
 struct TermGuard;
 impl Drop for TermGuard {
     fn drop(&mut self) {
-        let _ = disable_raw_mode();
-        if let Ok(mut tty) = OpenOptions::new().write(true).open("/dev/tty") {
-            let _ = execute!(tty, LeaveAlternateScreen, cursor::Show);
-        }
+        restore_terminal();
     }
+}
+
+
+
+fn restore_terminal() {
+    let _ = disable_raw_mode();
+    if let Ok(mut tty) = OpenOptions::new().write(true).open("/dev/tty") {
+        let _ = execute!(tty, DisableMouseCapture, LeaveAlternateScreen, cursor::Show);
+    }
+}
+
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        previous(info);
+    }));
 }
 
 /// Draws on /dev/tty so stdout stays free to carry the result back to the shell widget.
 pub fn run() -> io::Result<Option<String>> {
+    run_mode(false)
+}
+
+pub fn run_overlay() -> io::Result<Option<String>> {
+    run_mode(true)
+}
+
+fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
+    if !overlay_mode {
+        validate_persistent_environment()?;
+    }
     let cfg = Config::load();
-    let tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(unix)]
     for sig in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT, signal_hook::consts::SIGHUP] {
         let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
     }
+    install_panic_hook();
     enable_raw_mode()?;
     let _guard = TermGuard;
-    let mut out = tty;
-    execute!(out, EnterAlternateScreen, cursor::Hide)?;
-    let mut term = Terminal::new(CrosstermBackend::new(out))?;
+    execute!(tty, EnterAlternateScreen, EnableMouseCapture, cursor::Hide)?;
+    let mut term = Terminal::new(CrosstermBackend::new(tty.try_clone()?))?;
     let mut app = App::new(cfg, std::env::current_dir()?);
+    let toggle_key = ToggleKey::parse(&app.cfg.shell.toggle_key)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid shell.toggle_key: {error}")))?;
+    let mut session_mode = SessionMode::Nav;
+    let mut hud_visible = true;
+    let mut shells = if overlay_mode {
+        Vec::new()
+    } else {
+        let size = term.size()?;
+        let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
+        vec![ShellPane::new(&app.cwd, shell_rows, shell_cols)?]
+    };
+    let mut active_tab = 0usize;
+    let mut copy_mode = None;
     loop {
-        term.draw(|f| draw(f, &mut app))?;
-        if app.quit || stop.load(Ordering::Relaxed) { break; }
-        let wait = if app.animating() { Duration::from_millis(16) } else { Duration::from_millis(250) };
-        if event::poll(wait)? {
-            if let Event::Key(k) = event::read()? {
-                if k.kind == KeyEventKind::Press { app.on_key(k); }
+        let frame_started = Instant::now();
+        if overlay_mode {
+            term.draw(|f| draw_legacy_overlay(f, &mut app))?;
+            if app.quit || stop.load(Ordering::Relaxed) {
+                break;
             }
+            let wait = if app.anim() < 1.0 {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(250)
+            };
+            if event::poll(wait)? {
+                if let Event::Key(key) = event::read()? {
+                    if key.kind == KeyEventKind::Press {
+                        let action = app.on_key(key);
+                        dispatch_overlay_action(&mut app, action);
+                    }
+                }
+            }
+            continue;
+        }
+        let size = term.size()?;
+        let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
+        for shell in &mut shells {
+            shell.resize(shell_rows, shell_cols)?;
+        }
+        term.draw(|f| draw(
+            f,
+            &mut app,
+            &shells,
+            active_tab,
+            session_mode,
+            hud_visible,
+            copy_mode,
+        ))?;
+        if app.quit || stop.load(Ordering::Relaxed) { break; }
+        let shell = &mut shells[active_tab];
+        let wait = if shell.is_exited() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_millis(16)
+        };
+        let active_events = shell.wait_for_output(wait)?;
+        for event in active_events {
+            match event {
+                ShellEvent::Cwd(cwd) => app.follow_shell_cwd(cwd),
+                ShellEvent::CommandFinished(_status) => app.refresh_after_shell_command(),
+            }
+        }
+        let mut refresh_inactive = false;
+        for (index, shell) in shells.iter_mut().enumerate() {
+            if index != active_tab {
+                let events = shell.wait_for_output(Duration::ZERO)?;
+                if shell.cwd() == app.cwd
+                    && events
+                        .iter()
+                        .any(|event| matches!(event, ShellEvent::CommandFinished(_)))
+                {
+                    refresh_inactive = true;
+                }
+            }
+        }
+        if refresh_inactive {
+            app.refresh_after_shell_command();
+        }
+        let mut active_exited = false;
+        let mut index = 0;
+        while index < shells.len() {
+            if shells[index].is_exited() {
+                if index == active_tab {
+                    active_exited = true;
+                }
+                shells.remove(index);
+                if index < active_tab {
+                    active_tab -= 1;
+                } else if index == active_tab && active_tab == shells.len() {
+                    active_tab = active_tab.saturating_sub(1);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if shells.is_empty() {
+            app.quit = true;
+            break;
+        }
+        if active_exited {
+            copy_mode = None;
+            app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+        }
+        let shell = &mut shells[active_tab];
+        if event::poll(Duration::from_millis(1))? {
+            let input = event::read()?;
+            if matches!(&input, Event::Key(key) if key.kind == KeyEventKind::Press) {
+                app.notice = None;
+            }
+            match input {
+                Event::Key(k) if k.kind == KeyEventKind::Press && toggle_key.matches(k) => {
+                    copy_mode = None;
+                    session_mode = match session_mode {
+                        SessionMode::Nav => SessionMode::Shell,
+                        SessionMode::Shell => SessionMode::Nav,
+                    };
+                }
+
+                Event::Key(k) if copy_mode.is_some() && k.kind == KeyEventKind::Press => {
+                    let mut selection = copy_mode.unwrap();
+                    let rows = shell.with_screen(|screen| screen.size().0);
+                    match k.code {
+                        KeyCode::Up => selection.cursor = selection.cursor.saturating_sub(1),
+                        KeyCode::Down => {
+                            selection.cursor =
+                                selection.cursor.saturating_add(1).min(rows.saturating_sub(1));
+                        }
+                        KeyCode::Home => selection.cursor = 0,
+                        KeyCode::End => selection.cursor = rows.saturating_sub(1),
+                        KeyCode::PageUp => shell.scrollback_by(rows as isize),
+                        KeyCode::PageDown => shell.scrollback_by(-(rows as isize)),
+                        KeyCode::Char('v') if k.modifiers == KeyModifiers::NONE => {
+                            selection.anchor = selection.cursor;
+                        }
+                        KeyCode::Char('y') if k.modifiers == KeyModifiers::NONE => {
+                            let text = shell.copy_lines(selection.anchor, selection.cursor);
+                            match copy_to_clipboard(&text) {
+                                Ok(()) => {
+                                    app.notice = Some("Copied selection to clipboard.".into());
+                                    copy_mode = None;
+                                }
+                                Err(error) => {
+                                    app.notice = Some(format!("Clipboard copy failed: {error}"));
+                                }
+                            }
+                        }
+                        KeyCode::Esc | KeyCode::Char('q') => copy_mode = None,
+                        _ => {}
+                    }
+                    if copy_mode.is_some() {
+                        copy_mode = Some(selection);
+                    }
+                }
+                Event::Key(k) if k.kind == KeyEventKind::Press
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && k.code == KeyCode::Char('h')
+                    && app.overlay.is_none()
+                    && (!hud_visible || (session_mode == SessionMode::Nav && !app.searching)) =>
+                {
+                    hud_visible = !hud_visible;
+                    session_mode = if hud_visible {
+                        SessionMode::Nav
+                    } else {
+                        SessionMode::Shell
+                    };
+                }
+                Event::Key(k) if session_mode == SessionMode::Shell
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::NONE
+                    && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown)
+                    && shell.prompt_ready()
+                    && !shell.with_screen(vt100::Screen::alternate_screen) =>
+                {
+                    let rows = shell.with_screen(|screen| screen.size().0) as isize;
+                    shell.scrollback_by(if k.code == KeyCode::PageUp { rows } else { -rows });
+                }
+                Event::Key(k) if session_mode == SessionMode::Shell
+                    && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    if !toggle_key.matches(k) {
+                        let bytes = encode_key(k, shell.application_cursor());
+                        shell.write_input(&bytes)?;
+                    }
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Char('t' | 'T'))
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    let (rows, cols) = shell_size(size.width, size.height, hud_visible);
+                    shells.push(ShellPane::new(&app.cwd, rows, cols)?);
+                    active_tab = shells.len() - 1;
+                    app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Char('w' | 'W'))
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    shells.remove(active_tab);
+                    if shells.is_empty() {
+                        app.quit = true;
+                    } else {
+                        active_tab = active_tab.min(shells.len() - 1);
+                        app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+                    }
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Left | KeyCode::Right)
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    active_tab = if k.code == KeyCode::Left {
+                        (active_tab + shells.len() - 1) % shells.len()
+                    } else {
+                        (active_tab + 1) % shells.len()
+                    };
+                    app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::NONE
+                    && k.code == KeyCode::Char('v')
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    let row = shell.with_screen(|screen| screen.cursor_position().0);
+                    copy_mode = Some(CopyMode { anchor: row, cursor: row });
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::NONE
+                    && k.code == KeyCode::Char('C')
+                    && app.overlay.is_none()
+                    && !app.searching =>
+                {
+                    let command = format!("cd -- {}", shell_quote(&app.cwd.to_string_lossy()));
+                    send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, true)?;
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav && k.kind == KeyEventKind::Press => {
+                    let action = app.on_key(k);
+                    match action {
+                        Action::Run(command) => {
+                            send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, true)?;
+                        }
+                        Action::Insert(command) => {
+                            send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, false)?;
+                        }
+                        action => dispatch_action(&mut app, action, |cwd, command| {
+                            suspend_run(cwd, command, &mut term, &mut tty)
+                        })?,
+                    }
+                }
+                Event::Paste(text) if session_mode == SessionMode::Shell => {
+                    let bytes = encode_paste(&text, shell.bracketed_paste());
+                    shell.write_input(&bytes)?;
+                }
+                Event::Mouse(mouse) if copy_mode.is_some()
+                    && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
+                {
+                    shell.scrollback_by(if mouse.kind == MouseEventKind::ScrollUp { 5 } else { -5 });
+                }
+                Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible))
+                    && session_mode == SessionMode::Shell
+                    && shell.mouse_protocol_mode() != vt100::MouseProtocolMode::None =>
+                {
+                    let area = shell_pane_area(size.width, size.height, hud_visible);
+                    let mouse = localize_mouse(mouse, area);
+                    let bytes = encode_mouse(mouse, shell.mouse_protocol_encoding());
+                    shell.write_input(&bytes)?;
+                }
+                Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible))
+                    && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
+                {
+                    shell.scrollback_by(if mouse.kind == MouseEventKind::ScrollUp { 5 } else { -5 });
+                }
+                Event::Resize(width, height) => {
+                    let (rows, cols) = shell_size(width, height, hud_visible);
+                    for shell in &mut shells {
+                        shell.resize(rows, cols)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if app.quit {
+            break;
+        }
+        let remaining = Duration::from_millis(16).saturating_sub(frame_started.elapsed());
+        if !remaining.is_zero() {
+            std::thread::sleep(remaining);
         }
     }
     Ok(app.result.take())
+}
+
+fn validate_persistent_environment() -> io::Result<()> {
+    if !cfg!(target_os = "macos") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "persistent sessions currently require macOS and zsh; use --overlay",
+        ));
+    }
+    let shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/zsh".into());
+    if Path::new(&shell).file_name().and_then(|name| name.to_str()) != Some("zsh") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "persistent sessions currently support zsh only; use --overlay",
+        ));
+    }
+    Ok(())
+}
+
+fn send_to_shell(
+    app: &mut App,
+    shell: &mut ShellPane,
+    session_mode: &mut SessionMode,
+    text: &str,
+    execute: bool,
+) -> io::Result<()> {
+    if !shell.prompt_ready() || shell.is_exited() {
+        app.notice = Some(
+            "Shell prompt is busy or zsh hooks are not loaded; input not sent.".into(),
+        );
+        return Ok(());
+    }
+    let mut input = text.as_bytes().to_vec();
+    if execute {
+        input.push(b'\r');
+    }
+    shell.write_input(&input)?;
+    *session_mode = SessionMode::Shell;
+    Ok(())
+}
+
+fn dispatch_action(
+    app: &mut App,
+    action: Action,
+    mut run: impl FnMut(&Path, &str) -> io::Result<()>,
+) -> io::Result<()> {
+    match action {
+        Action::None => {}
+        Action::Cd(path) => {
+            app.result = Some(format!("x:cd -- {}", shell_quote(&path.to_string_lossy())));
+            app.quit = true;
+        }
+        Action::Run(command) => {
+            run(&app.cwd, &command)?;
+        }
+        Action::Insert(command) => {
+            app.result = Some(format!("i:{command}"));
+            app.quit = true;
+        }
+        Action::Quit => app.quit = true,
+    }
+    Ok(())
+}
+
+fn dispatch_overlay_action(app: &mut App, action: Action) {
+    match action {
+        Action::None => {}
+        Action::Cd(path) => {
+            app.result = Some(format!("x:cd -- {}", shell_quote(&path.to_string_lossy())));
+            app.quit = true;
+        }
+        Action::Run(command) => {
+            app.result = Some(format!("x:{command}"));
+            app.quit = true;
+        }
+        Action::Insert(command) => {
+            app.result = Some(format!("i:{command}"));
+            app.quit = true;
+        }
+        Action::Quit => app.quit = true,
+    }
+}
+
+fn suspend_run(
+    cwd: &Path,
+    command: &str,
+    term: &mut Terminal<CrosstermBackend<File>>,
+    tty: &mut File,
+) -> io::Result<()> {
+    disable_raw_mode()?;
+    execute!(tty, LeaveAlternateScreen, cursor::Show)?;
+
+    let command_result = run_child(cwd, command, tty);
+    let prompt_result = match &command_result {
+        Ok(code) => writeln!(tty, "\r\n[exit {code}] press any key to return to tman"),
+        Err(error) => writeln!(tty, "\r\ntman: {error}"),
+    };
+    let wait_result = if command_result.is_ok() {
+        enable_raw_mode().and_then(|()| wait_for_key())
+    } else {
+        Ok(())
+    };
+    let raw_mode_result = enable_raw_mode();
+    let screen_result = execute!(tty, EnterAlternateScreen, cursor::Hide);
+    let clear_result = term.clear();
+
+    prompt_result?;
+    raw_mode_result?;
+    screen_result?;
+    clear_result?;
+    wait_result?;
+    command_result.map(|_| ())
+}
+
+fn run_child(cwd: &Path, command: &str, tty: &File) -> io::Result<i32> {
+    let shell = std::env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let mut child = Command::new(shell);
+    child
+        .arg("-c")
+        .arg(command)
+        .current_dir(cwd)
+        .stdin(Stdio::from(tty.try_clone()?))
+        .stdout(Stdio::from(tty.try_clone()?))
+        .stderr(Stdio::from(tty.try_clone()?));
+    unsafe {
+        child.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let _sigint_guard = SigintGuard::ignore()?;
+    let status = child.status()?;
+    Ok(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
+
+fn wait_for_key() -> io::Result<()> {
+    loop {
+        if let Event::Key(key) = event::read()? {
+            if key.kind == KeyEventKind::Press {
+                return Ok(());
+            }
+        }
+    }
+}
+
+struct SigintGuard(libc::sighandler_t);
+
+impl SigintGuard {
+    fn ignore() -> io::Result<Self> {
+        let previous = unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
+        if previous == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(previous))
+    }
+}
+
+impl Drop for SigintGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::signal(libc::SIGINT, self.0);
+        }
+    }
 }
 
 fn parse_hex(s: &str) -> Option<Color> {
@@ -103,7 +596,15 @@ fn block<'a>(title: String, c: Color) -> Block<'a> {
         .border_style(Style::default().fg(c)).title(Span::styled(format!(" {title} "), Style::default().fg(c).add_modifier(Modifier::BOLD)))
 }
 
-pub fn draw(f: &mut Frame, app: &mut App) {
+fn draw(
+    f: &mut Frame,
+    app: &mut App,
+    shells: &[ShellPane],
+    active_tab: usize,
+    session_mode: SessionMode,
+    hud_visible: bool,
+    copy_mode: Option<CopyMode>,
+) {
     let area = f.size();
     let acc = accent(app);
     if area.width < 40 || area.height < 10 {
@@ -111,7 +612,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         return;
     }
     let rows = Layout::default().direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(3), Constraint::Length(1)]).split(area);
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
 
     // header: where am I
     let mut h = vec![Span::styled(display_path(&app.cwd), Style::default().add_modifier(Modifier::BOLD))];
@@ -122,22 +629,326 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         h.push(Span::styled(format!("  +{} ~{} ?{}", g.staged, g.modified, g.untracked), Style::default().fg(DIM)));
     }
-    f.render_widget(Paragraph::new(Line::from(h)).block(block("tman".into(), acc)), rows[0]);
+    let mode_label = match (copy_mode, session_mode) {
+        (Some(_), _) => "COPY",
+        (None, SessionMode::Nav) => "NAV",
+        (None, SessionMode::Shell) => "SHELL",
+    };
+    f.render_widget(
+        Paragraph::new(Line::from(h)).block(block(format!("tman · {mode_label}"), acc)),
+        rows[0],
+    );
 
-    // body: list + sliding context panel
-    let eased = { let t = app.anim(); 1.0 - (1.0 - t).powi(3) };
-    let right_pct = if app.cfg.ui.preview && area.width >= 70 { (eased * 45.0) as u16 } else { 0 };
-    let cols = Layout::default().direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(100 - right_pct), Constraint::Percentage(right_pct)]).split(rows[1]);
-    draw_list(f, app, cols[0], acc);
-    if right_pct > 8 {
-        let title = if app.mode == Mode::Menu { "MISSION CONTROL".to_string() } else { format!("PREVIEW  {}", app.preview.title.chars().take(40).collect::<String>()) };
-        let lines: Vec<Line> = app.preview.lines.iter().map(|l| style_preview_line(l, acc)).collect();
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block(title, DIM)), cols[1]);
+    draw_tab_bar(f, shells, active_tab, rows[1], acc);
+    let (shell_area, hud_area) = main_areas(rows[2], hud_visible);
+    let shell = &shells[active_tab];
+    let selected_rows = copy_mode.map(|mode| {
+        (
+            mode.anchor.min(mode.cursor),
+            mode.anchor.max(mode.cursor),
+            mode.cursor,
+        )
+    });
+    draw_shell(
+        f,
+        shell,
+        shell_area,
+        acc,
+        !hud_visible || session_mode == SessionMode::Shell || copy_mode.is_some(),
+        selected_rows,
+    );
+    if let Some(hud_area) = hud_area {
+        draw_hud(
+            f,
+            app,
+            hud_area,
+            acc,
+            session_mode == SessionMode::Nav && copy_mode.is_none(),
+        );
     }
 
-    f.render_widget(Paragraph::new(footer(app, acc, rows[2].width)), rows[2]);
+    f.render_widget(
+        Paragraph::new(if copy_mode.is_some() {
+            copy_footer(app)
+        } else {
+            footer(app, acc, rows[3].width, session_mode, hud_visible)
+        }),
+        rows[3],
+    );
     if let Some(ov) = &app.overlay { draw_overlay(f, ov, acc, area); }
+}
+
+#[derive(Clone, Copy)]
+struct CopyMode {
+    anchor: u16,
+    cursor: u16,
+}
+
+fn draw_tab_bar(f: &mut Frame, shells: &[ShellPane], active_tab: usize, area: Rect, accent: Color) {
+    let tabs = shells.iter().enumerate().map(|(index, _)| {
+        let label = format!(" {} zsh ", index + 1);
+        let style = if index == active_tab {
+            Style::default().fg(Color::Black).bg(accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(DIM)
+        };
+        Span::styled(label, style)
+    });
+    f.render_widget(Paragraph::new(Line::from_iter(tabs)), area);
+}
+
+fn draw_legacy_overlay(f: &mut Frame, app: &mut App) {
+    let area = f.size();
+    if area.width < 40 || area.height < 10 {
+        f.render_widget(
+            Paragraph::new("terminal too small").style(Style::default().fg(DIM)),
+            area,
+        );
+        return;
+    }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(3), Constraint::Length(1)])
+        .split(area);
+    let acc = accent(app);
+    let mut header = vec![Span::styled(
+        display_path(&app.cwd),
+        Style::default().add_modifier(Modifier::BOLD),
+    )];
+    if let Some(git) = &app.git {
+        header.push(Span::styled(
+            format!("   ⎇ {}", git.branch),
+            Style::default().fg(Color::Rgb(80, 220, 150)),
+        ));
+        header.push(Span::styled(
+            format!("  +{} ~{} ?{}", git.staged, git.modified, git.untracked),
+            Style::default().fg(DIM),
+        ));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(header)).block(block("tman · OVERLAY".into(), acc)),
+        rows[0],
+    );
+    draw_hud(f, app, rows[1], acc, true);
+    f.render_widget(
+        Paragraph::new(hud_footer(app, acc, rows[2].width)),
+        rows[2],
+    );
+    if let Some(overlay) = &app.overlay {
+        draw_overlay(f, overlay, acc, area);
+    }
+}
+
+fn main_areas(body: Rect, hud_visible: bool) -> (Rect, Option<Rect>) {
+    if !hud_visible {
+        return (body, None);
+    }
+    if body.width >= 100 {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(66), Constraint::Percentage(34)])
+            .split(body);
+        (panes[0], Some(panes[1]))
+    } else {
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+            .split(body);
+        (panes[0], Some(panes[1]))
+    }
+}
+
+fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, accent: Color, focused: bool) {
+    let border = if focused { accent } else { DIM };
+    let title = if focused { "HUD · FOCUS" } else { "HUD" };
+    let panel = block(title.into(), border);
+    let inner = panel.inner(area);
+    f.render_widget(panel, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let preview_percent = (app.anim() * 38.0) as u16;
+    if app.cfg.ui.preview && inner.height >= 10 && preview_percent > 0 {
+        let panes = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(100 - preview_percent),
+                Constraint::Percentage(preview_percent),
+            ])
+            .split(inner);
+        draw_list(f, app, panes[0], accent, focused);
+        draw_preview(f, app, panes[1], accent);
+    } else if app.cfg.ui.preview && inner.width >= 70 && inner.height >= 5 {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(inner);
+        draw_list(f, app, panes[0], accent, focused);
+        draw_preview(f, app, panes[1], accent);
+    } else {
+        draw_list(f, app, inner, accent, focused);
+    }
+}
+
+fn draw_preview(f: &mut Frame, app: &App, area: Rect, accent: Color) {
+    let title = if app.mode == Mode::Menu {
+        "MISSION CONTROL".to_string()
+    } else {
+        format!("PREVIEW  {}", app.preview.title.chars().take(40).collect::<String>())
+    };
+    let lines: Vec<Line> = app.preview.lines.iter().map(|l| style_preview_line(l, accent)).collect();
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block(title, DIM)),
+        area,
+    );
+}
+
+fn draw_shell(
+    f: &mut Frame,
+    shell: &ShellPane,
+    area: Rect,
+    accent: Color,
+    focused: bool,
+    selected_rows: Option<(u16, u16, u16)>,
+) {
+    let title = match shell.exit_code() {
+        Some(code) => format!("SHELL EXITED ({code})"),
+        None if focused => "SHELL · FOCUS".to_string(),
+        None => "SHELL".to_string(),
+    };
+    let panel = block(title, if focused { accent } else { DIM });
+    let inner = panel.inner(area);
+    f.render_widget(panel, area);
+    let truecolor = crate::shell::supports_truecolor();
+    let cursor = shell.with_screen(|screen| {
+        let (rows, cols) = screen.size();
+        let buffer = f.buffer_mut();
+        for row in 0..rows.min(inner.height) {
+            for col in 0..cols.min(inner.width) {
+                let Some(cell) = screen.cell(row, col) else { continue };
+                let (mut fg, mut bg) = (
+                    vt_color(cell.fgcolor(), truecolor),
+                    vt_color(cell.bgcolor(), truecolor),
+                );
+                if cell.inverse() {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if let Some((first, last, cursor)) = selected_rows {
+                    if (first..=last).contains(&row) {
+                        bg = if row == cursor {
+                            Color::Rgb(75, 95, 125)
+                        } else {
+                            Color::Rgb(48, 62, 82)
+                        };
+                    }
+                }
+                let mut style = Style::default().fg(fg).bg(bg);
+                if cell.bold() { style = style.add_modifier(Modifier::BOLD); }
+                if cell.dim() { style = style.add_modifier(Modifier::DIM); }
+                if cell.italic() { style = style.add_modifier(Modifier::ITALIC); }
+                if cell.underline() { style = style.add_modifier(Modifier::UNDERLINED); }
+                let x = inner.x + col;
+                let y = inner.y + row;
+                buffer.set_style(Rect { x, y, width: 1, height: 1 }, style);
+                if !cell.is_wide_continuation() && !cell.contents().is_empty() {
+                    buffer.set_stringn(x, y, cell.contents(), inner.right().saturating_sub(x) as usize, style);
+                }
+            }
+        }
+        if screen.hide_cursor() || screen.scrollback() > 0 {
+            None
+        } else {
+            let (row, col) = screen.cursor_position();
+            (row < inner.height && col < inner.width).then_some((inner.x + col, inner.y + row))
+        }
+    });
+    if let Some((x, y)) = cursor {
+        f.set_cursor(x, y);
+    }
+}
+
+fn vt_color(color: vt100::Color, truecolor: bool) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(index) => Color::Indexed(index),
+        vt100::Color::Rgb(red, green, blue) if truecolor => Color::Rgb(red, green, blue),
+        vt100::Color::Rgb(red, green, blue) => {
+            let red = (u16::from(red) * 5 + 127) / 255;
+            let green = (u16::from(green) * 5 + 127) / 255;
+            let blue = (u16::from(blue) * 5 + 127) / 255;
+            Color::Indexed((16 + 36 * red + 6 * green + blue) as u8)
+        }
+    }
+}
+
+fn shell_size(width: u16, height: u16, hud_visible: bool) -> (u16, u16) {
+    let area = Rect::new(0, 0, width, height);
+    if width < 40 || height < 10 {
+        return (height.max(5), width.max(20));
+    }
+    let rows = Layout::default().direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    let (shell_area, _) = main_areas(rows[2], hud_visible);
+    let inner = block("SHELL".into(), Color::Reset).inner(shell_area);
+    (inner.height.max(1), inner.width.max(1))
+}
+
+fn shell_pane_area(width: u16, height: u16, hud_visible: bool) -> Rect {
+    let area = Rect::new(0, 0, width, height);
+    if width < 40 || height < 10 {
+        return area;
+    }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    main_areas(rows[2], hud_visible).0
+}
+
+fn is_shell_area(mouse: MouseEvent, area: Rect) -> bool {
+    mouse.column >= area.x
+        && mouse.column < area.x.saturating_add(area.width)
+        && mouse.row >= area.y
+        && mouse.row < area.y.saturating_add(area.height)
+}
+
+fn localize_mouse(mut mouse: MouseEvent, area: Rect) -> MouseEvent {
+    let inner = block("SHELL".into(), Color::Reset).inner(area);
+    mouse.column = mouse.column.saturating_sub(inner.x);
+    mouse.row = mouse.row.saturating_sub(inner.y);
+    mouse
+}
+
+fn copy_to_clipboard(text: &str) -> io::Result<()> {
+    let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::BrokenPipe, "pbcopy did not accept standard input")
+    })?;
+    let write_result = stdin.write_all(text.as_bytes());
+    drop(stdin);
+    let status = child.wait()?;
+    write_result?;
+    if !status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("pbcopy exited with status {status}"),
+        ));
+    }
+    Ok(())
 }
 
 fn style_preview_line(l: &str, acc: Color) -> Line<'static> {
@@ -153,9 +964,9 @@ fn style_preview_line(l: &str, acc: Color) -> Line<'static> {
     Line::styled(l.to_string(), s)
 }
 
-fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color) {
+fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color, focused: bool) {
     let title = match &app.mode { Mode::Menu => "ACTIONS".to_string(), m => m.title().to_string() };
-    let b = block(title, acc);
+    let b = block(title, if focused { acc } else { DIM });
     let inner = b.inner(area);
     f.render_widget(b, area);
     let (list_area, input_area) = if app.searching {
@@ -208,7 +1019,70 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color) {
     }
 }
 
-fn footer(app: &App, acc: Color, width: u16) -> Line<'static> {
+fn footer(
+    app: &App,
+    acc: Color,
+    width: u16,
+    session_mode: SessionMode,
+    hud_visible: bool,
+) -> Line<'static> {
+    let toggle_key = app.cfg.shell.toggle_key.as_str();
+    if let Some(notice) = &app.notice {
+        return Line::styled(
+            format!(" {notice}"),
+            Style::default().fg(Color::Rgb(240, 200, 90)),
+        );
+    }
+    if !hud_visible {
+        return Line::from(vec![
+            Span::raw(" "),
+            Span::styled(toggle_key.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)),
+            Span::styled(" focus · ", Style::default().fg(DIM)),
+            Span::styled("h", Style::default().fg(acc).add_modifier(Modifier::BOLD)),
+            Span::styled(" Hide/show the HUD panel", Style::default().fg(DIM)),
+        ]);
+    }
+    if session_mode == SessionMode::Shell {
+        return Line::from(vec![
+            Span::raw(" "),
+            Span::styled(toggle_key.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)),
+            Span::styled(" focus HUD · keys go to shell", Style::default().fg(DIM)),
+        ]);
+    }
+
+    let extra_hint = if app.overlay.is_none() && !app.searching {
+        format!("  {toggle_key} Switch · h Hide/show the HUD panel")
+    } else {
+        format!("  {toggle_key} Switch")
+    };
+    let available_width = width.saturating_sub(UnicodeWidthStr::width(extra_hint.as_str()) as u16);
+    let mut line = hud_footer(app, acc, available_width);
+    if app.overlay.is_none() && !app.searching {
+        line.spans.push(Span::raw("  "));
+        line.spans.push(Span::styled(toggle_key.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)));
+        line.spans.push(Span::styled(" Switch · ", Style::default().fg(DIM)));
+        line.spans.push(Span::styled("h", Style::default().fg(acc).add_modifier(Modifier::BOLD)));
+        line.spans.push(Span::styled(" Hide/show the HUD panel", Style::default().fg(DIM)));
+    } else {
+        line.spans.push(Span::styled(extra_hint, Style::default().fg(DIM)));
+    }
+    line
+}
+
+fn copy_footer(app: &App) -> Line<'static> {
+    if let Some(notice) = &app.notice {
+        return Line::styled(
+            format!(" {notice}"),
+            Style::default().fg(Color::Rgb(240, 200, 90)),
+        );
+    }
+    Line::from(vec![
+        Span::styled(" COPY ", Style::default().fg(Color::Black).bg(accent(app)).add_modifier(Modifier::BOLD)),
+        Span::styled(" ↑↓ select · v anchor · y copy to pbcopy · PgUp/PgDn scroll · Esc cancel", Style::default().fg(DIM)),
+    ])
+}
+
+fn hud_footer(app: &App, acc: Color, width: u16) -> Line<'static> {
     let keys = footer_keys(&app.mode, app.searching, app.overlay.is_some());
     if app.overlay.is_none() && !app.searching && app.mode == Mode::Files {
         return file_footer(&keys, acc, width as usize);
@@ -308,6 +1182,105 @@ fn footer_line(keys: &[(&str, &str)], acc: Color, gap: usize) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_rgb_colors_fall_back_to_xterm_256_palette() {
+        assert_eq!(
+            vt_color(vt100::Color::Rgb(255, 0, 0), false),
+            Color::Indexed(196)
+        );
+        assert_eq!(
+            vt_color(vt100::Color::Rgb(255, 0, 0), true),
+            Color::Rgb(255, 0, 0)
+        );
+    }
+
+    #[test]
+    fn undersized_terminals_keep_the_virtual_shell_size_safe() {
+        assert_eq!(shell_size(1, 1, false), (5, 20));
+    }
+
+
+    #[test]
+    fn shell_gets_the_primary_area_and_expands_when_hud_is_hidden() {
+        let wide = Rect::new(0, 0, 120, 40);
+        let (wide_shell, wide_hud) = main_areas(wide, true);
+        let wide_hud = wide_hud.unwrap();
+        assert!(wide_shell.width > wide_hud.width);
+
+        let narrow = Rect::new(0, 0, 80, 40);
+        let (narrow_shell, narrow_hud) = main_areas(narrow, true);
+        let narrow_hud = narrow_hud.unwrap();
+        assert_eq!(narrow_shell.width, narrow_hud.width);
+        assert!(narrow_shell.height > narrow_hud.height);
+
+        assert_eq!(main_areas(wide, false), (wide, None));
+    }
+
+    #[test]
+    fn footer_reports_the_active_focus_and_hud_visibility_keys() {
+        let app = App::new(Config::default(), std::env::current_dir().unwrap());
+        assert!(footer(&app, Color::White, 100, SessionMode::Nav, true)
+            .to_string()
+            .contains("Switch"));
+        assert!(footer(&app, Color::White, 100, SessionMode::Nav, true)
+            .to_string()
+            .contains("Hide/show the HUD panel"));
+        assert!(footer(&app, Color::White, 100, SessionMode::Shell, true)
+            .to_string()
+            .contains("keys go to shell"));
+        assert!(footer(&app, Color::White, 100, SessionMode::Shell, false)
+            .to_string()
+            .contains("Hide/show the HUD panel"));
+    }
+
+    #[test]
+    fn run_child_returns_the_shell_exit_code() {
+        let null = File::open("/dev/null").unwrap();
+        assert_eq!(run_child(Path::new("/"), "exit 7", &null).unwrap(), 7);
+    }
+
+    #[test]
+    fn dispatcher_runs_commands_without_exiting_tman() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        let cwd = app.cwd.clone();
+        let mut ran = None;
+        dispatch_action(&mut app, Action::Run("git status".into()), |run_cwd, command| {
+            assert_eq!(run_cwd, cwd);
+            ran = Some(command.to_string());
+            Ok(())
+        }).unwrap();
+        assert_eq!(ran.as_deref(), Some("git status"));
+        assert!(app.result.is_none());
+        assert!(!app.quit);
+
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        dispatch_action(&mut app, Action::Insert("git status".into()), |_, _| Ok(())).unwrap();
+        assert_eq!(app.result.as_deref(), Some("i:git status"));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn dispatcher_turns_directory_change_into_existing_shell_protocol() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        let path = std::path::PathBuf::from("/tmp/tman path");
+        dispatch_action(&mut app, Action::Cd(path), |_, _| Ok(())).unwrap();
+        assert_eq!(app.result.as_deref(), Some("x:cd -- '/tmp/tman path'"));
+        assert!(app.quit);
+    }
+
+    #[test]
+    fn overlay_dispatcher_preserves_exit_and_run_protocol() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        dispatch_overlay_action(&mut app, Action::Run("git status".into()));
+        assert_eq!(app.result.as_deref(), Some("x:git status"));
+        assert!(app.quit);
+
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        dispatch_overlay_action(&mut app, Action::Insert("git status".into()));
+        assert_eq!(app.result.as_deref(), Some("i:git status"));
+        assert!(app.quit);
+    }
 
     #[test]
     fn footer_compacts_spacing_and_labels_to_fit() {
