@@ -1,357 +1,338 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>tman</title>
-  <meta name="description" content="tman is a persistent terminal session manager with an interactive navigation HUD. Written in Rust, for macOS.">
-  <style>
-    :root { --bg:#fff; --fg:#1f2328; --muted:#656d76; --link:#0a58ca; --border:#d0d7de; --code:#f3f4f6; }
-    :root:not([data-theme="light"]) { color-scheme: light dark; }
-    @media (prefers-color-scheme: dark) {
-      :root:not([data-theme="light"]) { --bg:#0f0f0f; --fg:#e6e6e6; --muted:#9a9a9a; --link:#5b8cff; --border:#2a2a2a; --code:#1c1c1c; }
-    }
-    :root[data-theme="dark"] { --bg:#0f0f0f; --fg:#e6e6e6; --muted:#9a9a9a; --link:#5b8cff; --border:#2a2a2a; --code:#1c1c1c; }
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tman</title>
+<meta name="description" content="tman is a terminal with a navigation menu beside it. Written in Rust, for macOS.">
+<style>
+  :root { --bg:#fafafa; --fg:#171717; --muted:#737373; --line:#e5e5e5; --soft:#f0f0f0; --accent:#0e7490; }
+  :root:not([data-theme="light"]) { color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) { --bg:#0c0c0c; --fg:#e8e8e8; --muted:#8a8a8a; --line:#262626; --soft:#161616; --accent:#67e8f9; }
+  }
+  :root[data-theme="dark"] { color-scheme: dark; --bg:#0c0c0c; --fg:#e8e8e8; --muted:#8a8a8a; --line:#262626; --soft:#161616; --accent:#67e8f9; }
 
-    * { box-sizing: border-box; }
-    html { scroll-behavior: smooth; }
-    body { margin:0; background:var(--bg); color:var(--fg); font:17px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-    a { color:var(--link); text-decoration:none; }
-    a:hover { text-decoration:underline; }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:16px/1.7 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; -webkit-font-smoothing:antialiased; }
+  a { color:inherit; text-decoration:underline; text-decoration-color:var(--line); text-underline-offset:4px; transition:text-decoration-color .2s; }
+  a:hover { text-decoration-color:var(--accent); }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:3px; border-radius:2px; }
 
-    .layout { display:flex; min-height:100vh; }
-    nav { width:240px; flex-shrink:0; padding:1.5rem; border-right:1px solid var(--border); position:sticky; top:0; height:100vh; overflow-y:auto; }
-    nav .name { font-weight:700; font-size:1.15rem; color:var(--fg); display:block; margin-bottom:1.5rem; }
-    nav a { display:block; padding:0.3rem 0; }
-    nav .group { margin:1.5rem 0 0.25rem; font-size:0.85rem; font-weight:600; color:var(--muted); }
+  main { max-width:36rem; margin:0 auto; padding:2rem 1.5rem 5rem; text-align:center; }
 
-    main { flex:1; min-width:0; padding:2rem 2.5rem 4rem; max-width:52rem; }
-    .top { display:flex; justify-content:space-between; align-items:flex-start; gap:1rem; flex-wrap:wrap; }
-    h1 { margin:0; font-size:2rem; line-height:1.2; }
-    .sub { margin:0.25rem 0 0; font-size:1.1rem; }
-    .buttons { display:flex; gap:0.5rem; }
-    .buttons a, .buttons button { font:inherit; font-size:0.9rem; font-weight:600; color:var(--fg); background:none; border:1px solid var(--border); border-radius:4px; padding:0.35rem 0.8rem; cursor:pointer; }
-    .buttons a:hover, .buttons button:hover { text-decoration:none; background:var(--code); }
-    .buttons a { display:inline-flex; align-items:center; gap:0.45rem; }
-    .buttons svg { width:16px; height:16px; display:block; }
+  .bar { display:flex; justify-content:center; align-items:center; gap:1.25rem; flex-wrap:wrap; font-size:.85rem; }
+  .bar > a:not(.btn) { color:var(--muted); text-decoration:none; }
+  .bar > a:not(.btn):hover { color:var(--fg); }
+  .btn { font:inherit; font-size:.85rem; font-weight:400; line-height:inherit; color:var(--muted); background:none; border:0; padding:0; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:.45rem; }
+  .btn:hover { color:var(--fg); }
+  .btn svg { width:16px; height:16px; display:block; }
+  .ico svg { width:100%; height:100%; }
+  .star { fill:none; stroke:currentColor; stroke-width:2; stroke-linejoin:round; transition:transform .4s ease, fill .2s ease, stroke .2s ease; }
+  .btn:hover .star { fill:#e3b341; stroke:#e3b341; transform:rotate(72deg) scale(1.2); }
+  .ico { position:relative; width:16px; height:16px; display:block; flex-shrink:0; }
+  #theme:active { opacity:.7; }
+  .ico svg { position:absolute; inset:0; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; transition:transform .45s ease, opacity .3s ease; }
+  .moon { opacity:0; transform:rotate(-90deg) scale(.4); }
+  [data-theme="dark"] .sun { opacity:1; transform:none; }
+  [data-theme="dark"] .moon { opacity:0; transform:rotate(-90deg) scale(.4); }
+  [data-theme="light"] .sun { opacity:0; transform:rotate(90deg) scale(.4); }
+  [data-theme="light"] .moon { opacity:1; transform:none; }
 
-    /* star: outline, fills and spins a little on hover */
-    .star { fill:none; stroke:currentColor; stroke-width:2; stroke-linejoin:round; transition:transform 0.4s ease, fill 0.2s ease, stroke 0.2s ease; }
-    .buttons a:hover .star { fill:#e3b341; stroke:#e3b341; transform:rotate(72deg) scale(1.2); }
+  h1 { margin:5rem 0 .5rem; font-size:clamp(3.5rem, 14vw, 5.5rem); font-weight:700; letter-spacing:-.04em; line-height:1; }
+  h1 i { display:inline-block; width:.5em; height:.09em; margin-left:.08em; background:var(--accent); animation:blink 1.1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity:0; } }
+  .tag { margin:0 auto; color:var(--muted); max-width:26rem; }
 
-    /* theme: sun and moon swap with a turn */
-    .buttons button { position:relative; width:2.4rem; height:2.1rem; padding:0; }
-    .buttons button svg { position:absolute; inset:0; margin:auto; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; transition:transform 0.45s ease, opacity 0.3s ease; }
-    .moon { opacity:0; transform:rotate(-90deg) scale(0.4); }
-    [data-theme="dark"] .sun { opacity:1; transform:none; }
-    [data-theme="dark"] .moon { opacity:0; transform:rotate(-90deg) scale(0.4); }
-    [data-theme="light"] .sun { opacity:0; transform:rotate(90deg) scale(0.4); }
-    [data-theme="light"] .moon { opacity:1; transform:none; }
-    .buttons button:hover svg { filter:none; }
-    .buttons button:active { transform:scale(0.94); }
-    @media (prefers-reduced-motion: reduce) {
-      .star, .buttons button svg { transition:none; }
-      .buttons a:hover .star { transform:none; }
-    }
+  .cmd { display:flex; align-items:center; justify-content:space-between; gap:1rem; margin:2.5rem auto 0; padding:.7rem .7rem .7rem 1rem; max-width:100%; border:1px solid var(--line); border-radius:8px; background:var(--soft); text-align:left; font-size:.85rem; }
+  .cmd code { overflow-x:auto; white-space:nowrap; background:none; padding:0; }
+  .cmd button { flex-shrink:0; font:inherit; font-size:.8rem; color:var(--muted); background:var(--bg); border:1px solid var(--line); border-radius:6px; padding:.2rem .6rem; cursor:pointer; }
+  .cmd button:hover { color:var(--fg); }
+  .after { margin:.75rem 0 0; font-size:.85rem; color:var(--muted); }
 
-    h2 { margin:2.75rem 0 0.5rem; font-size:1.4rem; line-height:1.3; }
-    h3 { margin:1.75rem 0 0.25rem; font-size:1.05rem; }
-    p, ul { margin:0.9rem 0; }
-    li { margin:0.3rem 0; }
+  .laptop { width:min(46rem, calc(100vw - 2rem)); margin:4rem 0 0 50%; transform:translateX(-50%); }
+  .lid { position:relative; padding:14px 14px 16px; border-radius:18px 18px 0 0; background:linear-gradient(180deg,#2b2b2e,#151517); border:1px solid #48484c; border-bottom:0; }
+  .cam { position:absolute; top:5px; left:50%; width:5px; height:5px; margin-left:-2.5px; border-radius:50%; background:#0a0a0a; box-shadow:inset 0 0 0 1px #3a3a3e; }
+  .screen { container-type:inline-size; aspect-ratio:16/10; background:#000; border-radius:6px; overflow:hidden; }
+  .base { position:relative; width:106%; height:14px; margin:0 -3%; border-radius:0 0 16px 16px / 0 0 12px 12px; background:linear-gradient(180deg,#d6d8dc 0,#aeb2b8 55%,#8d9197 100%); box-shadow:0 22px 28px -18px rgba(0,0,0,.45); }
+  .base::before { content:""; position:absolute; top:0; left:50%; width:18%; height:5px; transform:translateX(-50%); border-radius:0 0 8px 8px; background:linear-gradient(#8f939a,#b4b8be); }
+  .laptop + .after { margin-top:1.75rem; }
 
-    code, pre { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:0.88em; background:var(--code); }
-    code { padding:0.1em 0.35em; border-radius:3px; }
-    pre { padding:0.85rem 1rem; overflow-x:auto; border-radius:4px; border:1px solid var(--border); line-height:1.4; }
-    pre code { padding:0; background:none; }
+  .demo { --c:#22d3ee; --g:#4b5563; height:100%; display:flex; flex-direction:column; padding:1.1em .8em .8em; background:#000; color:#e5e5e5; text-align:left; font-size:1.65cqw; line-height:1.5; cursor:default; outline:none; }
+  .demo .box { position:relative; border:1px solid var(--g); border-radius:4px; padding:.9em .7em .5em; transition:border-color .2s; }
+  .demo .box.c { border-color:var(--c); }
+  .demo .box > em { position:absolute; top:-.8em; left:.7em; padding:0 .3em; background:#000; font-style:normal; font-weight:700; color:var(--g); }
+  .demo .box.c > em { color:var(--c); }
+  .demo .tab { align-self:flex-start; margin:.5em 0 .7em; padding:0 .6em; background:var(--c); color:#000; font-weight:700; }
+  .demo .row { flex:1; min-height:0; display:grid; grid-template-columns:1.6fr 1fr; gap:.5em; }
+  .demo .row.solo { grid-template-columns:1fr; }
+  .demo .shell { min-height:0; display:flex; }
+  .demo #d-term { flex:1; min-width:0; overflow:hidden; white-space:pre-wrap; word-break:break-all; }
+  .demo .cur { display:inline-block; width:.6em; height:1.2em; vertical-align:text-bottom; background:#9ca3af; }
+  .demo:not(:focus) .cur { opacity:.4; }
+  .demo .hud { display:flex; flex-direction:column; gap:.9em; padding-top:1.9em; min-height:0; }
+  .demo .hud.off { display:none; }
+  .demo #d-actions { flex:1; min-height:0; }
+  .demo .item { cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .demo .item:hover { background:#111827; }
+  .demo .sel, .demo .item.sel:hover { background:#0b2a30; color:var(--c); font-weight:700; }
+  .demo .ic { display:inline-block; width:1.6em; color:var(--g); }
+  .demo .sel .ic { color:var(--c); }
+  .demo .sec { color:var(--c); font-weight:700; }
+  .demo .vit { color:#e5e5e5; }
+  .demo .vit span { display:inline-block; width:6.5em; }
+  .demo .foot { margin-top:.5em; color:var(--g); white-space:nowrap; overflow:hidden; }
+  .demo .foot b { color:var(--c); }
 
-    .scroll { overflow-x:auto; }
-    table { border-collapse:collapse; width:100%; font-size:0.95rem; }
-    th, td { text-align:left; padding:0.45rem 1rem 0.45rem 0; border-bottom:1px solid var(--border); vertical-align:top; }
-    th { color:var(--muted); font-weight:600; }
-    .note { color:var(--muted); font-size:0.95rem; }
-    footer { margin-top:4rem; color:var(--muted); font-size:0.9rem; }
+  h2 { margin:5rem 0 1rem; font-size:1rem; font-weight:700; }
+  p { margin:.75rem 0; }
+  .list { list-style:none; padding:0; margin:0; color:var(--muted); }
+  .list li { margin:.4rem 0; }
+  .list b { color:var(--fg); font-weight:600; }
 
-    @media (max-width:760px) {
-      .layout { display:block; }
-      nav { width:auto; height:auto; position:static; border-right:0; border-bottom:1px solid var(--border); }
-      main { padding:1.5rem 1.25rem 3rem; }
-    }
-  </style>
+  code { font-family:inherit; font-size:.9em; background:var(--soft); border:1px solid var(--line); border-radius:4px; padding:.05em .4em; }
+  pre { margin:1rem 0; padding:1rem; text-align:left; font-size:.82rem; line-height:1.55; background:var(--soft); border:1px solid var(--line); border-radius:8px; overflow-x:auto; }
+  pre code { background:none; border:0; padding:0; font-size:inherit; }
+
+  .keys { width:100%; border-collapse:collapse; font-size:.88rem; }
+  .keys td { padding:.4rem 0; border-bottom:1px solid var(--line); }
+  .keys td:first-child { text-align:right; padding-right:1.25rem; width:45%; }
+  .keys td:last-child { text-align:left; color:var(--muted); }
+  .keys tr:last-child td { border-bottom:0; }
+  .scroll { overflow-x:auto; }
+
+  .muted { color:var(--muted); font-size:.88rem; }
+  footer { margin-top:5rem; color:var(--muted); font-size:.82rem; }
+
+  @media (max-width:560px) { .lid { padding:8px 8px 10px; } .screen { aspect-ratio:auto; } .demo { height:auto; font-size:10px; } .demo .row { grid-template-columns:1fr; } .demo .shell { min-height:6em; } .demo .foot { white-space:normal; } }
+  @media (prefers-reduced-motion: reduce) { .star, #theme svg { transition:none; } .btn:hover .star { transform:none; } h1 i { animation:none; } html { scroll-behavior:auto; } }
+</style>
 </head>
 <body>
-<div class="layout">
+<main>
 
-  <nav>
-    <a class="name" href="#">tman</a>
-    <a href="#install">Install</a>
-    <a href="#what-it-does">What it does</a>
-    <a href="#how-it-works">How it works</a>
-    <a href="#keys">Keys</a>
-    <a href="#overlay">Quick popup mode</a>
-    <a href="#config">Settings</a>
-    <a href="#requirements">What you need</a>
-    <a href="#shell-integration">Connecting to your shell</a>
-    <a href="#uninstall">Uninstall</a>
-    <a href="https://github.com/IamShreshth/Tman">Source code</a>
-    <a href="https://github.com/IamShreshth/Tman/issues">Report a bug</a>
-    <div class="group">Guides</div>
-    <a href="#macos">Install on a Mac</a>
-    <a href="#linux">Linux</a>
-  </nav>
+  <div class="bar">
+    <a href="#install">install</a>
+    <a href="#keys">keys</a>
+    <a class="btn" href="https://github.com/IamShreshth/Tman">
+      <svg class="star" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 15.1 8.6 22 9.3 16.8 14.1 18.2 21 12 17.6 5.8 21 7.2 14.1 2 9.3 8.9 8.6"/></svg>
+      star on github
+    </a>
+    <button class="btn" id="theme" type="button" aria-label="Toggle light and dark theme">
+      <span class="ico">
+        <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+        <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
+      </span>
+      theme
+    </button>
+  </div>
 
-  <main>
-    <div class="top">
-      <div>
-        <h1>tman</h1>
-        <p class="sub">Your terminal, with a menu next to it that helps you get around.</p>
-      </div>
-      <div class="buttons">
-        <a href="https://github.com/IamShreshth/Tman">
-          <svg class="star" viewBox="0 0 24 24" aria-hidden="true"><polygon points="12 2 15.1 8.6 22 9.3 16.8 14.1 18.2 21 12 17.6 5.8 21 7.2 14.1 2 9.3 8.9 8.6"/></svg>
-          Star on GitHub
-        </a>
-        <button id="theme" type="button" aria-label="Toggle light and dark theme">
-          <svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
-          <svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
-        </button>
+  <h1>tman<i aria-hidden="true"></i></h1>
+  <p class="tag">Your terminal, with a HUD beside it.</p>
+
+  <div class="cmd">
+    <code id="cmd">curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash</code>
+    <button id="copy" type="button">copy</button>
+  </div>
+  <p class="after">then <code>source ~/.zshrc</code> and run <code>tman</code></p>
+
+  <div class="laptop">
+  <div class="lid"><div class="cam"></div>
+  <div class="screen">
+  <div class="demo" id="demo" tabindex="0" role="application" aria-label="Interactive tman demo. Use arrow keys, enter, shift+s and h.">
+    <div class="box c" id="d-top"><em id="d-mode">tman · NAV</em><span id="d-path">~</span></div>
+    <span class="tab">1 zsh</span>
+    <div class="row" id="d-row">
+      <div class="box shell" id="d-shell"><em>SHELL</em><div id="d-term"></div></div>
+      <div class="box c hud" id="d-hud"><em id="d-hudlabel">HUD · FOCUS</em>
+        <div class="box c" id="d-actions"><em id="d-title">ACTIONS</em><div id="d-list"></div></div>
+        <div class="box"><em>MISSION CONTROL</em>
+          <div class="sec">SYSTEM VITALS</div>
+          <div class="vit"><span>Power:</span>83% (discharging)</div>
+          <div class="vit" style="margin:0"><span>Uptime:</span>4d 21h 59m</div>
+          <div class="vit" style="margin:0"><span>Load:</span>8.89 7.95 8.90</div>
+          <div class="vit" style="margin:0"><span>RAM:</span>6.3 GB / 8.0 GB</div>
+        </div>
       </div>
     </div>
+    <div class="foot"><b>↑↓</b> Move &nbsp; <b>Enter</b> Open &nbsp; <b>b</b> Bookmark dir &nbsp; <b>Esc</b> Close &nbsp; <b>shift+s</b> Switch · <b>h</b> Hide/show the HUD panel</div>
+  </div>
+  </div>
+  </div>
+  <div class="base"></div>
+  </div>
+  <p class="after">it’s playable: click it, then use <code>↑ ↓</code> <code>Enter</code> <code>Esc</code> <code>Shift+S</code> <code>h</code></p>
 
-    <p>
-      tman is a free, open-source tool for your Mac's terminal (the window where you type
-      commands). When you start it, you get your normal terminal on the left and a menu on the
-      right. The menu helps you jump between folders, find commands you typed before, manage
-      your code changes and start your projects, without having to remember the commands.
-    </p>
-    <p>
-      Press <code>Shift+S</code> to move between the terminal and the menu. Everything you
-      already use in your terminal, like vim, htop or fzf, keeps working.
-    </p>
-    <p>
-      Want the older, simpler version that pops up, does one thing and closes?
-      See <a href="#overlay">quick popup mode</a>.
-    </p>
+  <h2>What it does</h2>
+  <ul class="list">
+    <li><b>Real terminal.</b> Your history, shortcuts and settings stay.</li>
+    <li><b>Everything runs.</b> vim, htop, fzf and less work as usual.</li>
+    <li><b>Jump around.</b> Folders, bookmarks, history and search in the HUD.</li>
+    <li><b>Git at a glance.</b> Branch, changes, stage and unstage.</li>
+    <li><b>System vitals.</b> Power, uptime, load and RAM, live.</li>
+    <li><b>Project commands.</b> Detects Rust, Python, Node, Go, Docker, Make, CMake and Just.</li>
+    <li><b>Safe to close.</b> A crash restores your terminal.</li>
+  </ul>
 
-    <h2 id="install">Install</h2>
-    <p>1. Copy this into your terminal and press Enter:</p>
-    <pre><code>curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash</code></pre>
-    <p>2. Reload your terminal settings:</p>
-    <pre><code>source ~/.zshrc</code></pre>
-    <p>3. Start tman:</p>
-    <pre><code>tman             # the normal way: terminal + menu
-tman --overlay   # the older quick popup</code></pre>
+  <h2 id="install">Install</h2>
+  <p class="muted">macOS, Apple Silicon or Intel. zsh 5.0+.</p>
+  <pre><code>curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash
+source ~/.zshrc
+tman</code></pre>
+  <p class="muted">Or build it: <code>cargo install --git https://github.com/IamShreshth/Tman.git --locked</code><br>then add <code>eval "$(tman init zsh)"</code> to <code>~/.zshrc</code>.</p>
 
-    <h2 id="what-it-does">What it does</h2>
-    <ul>
-      <li><b>A real terminal inside tman:</b> it keeps your command history, shortcuts and settings.</li>
-      <li><b>Other programs work normally:</b> editors like vim and tools like htop, fzf and less run fine inside it.</li>
-      <li><b>Good colours and text:</b> full colour where your terminal supports it, and emoji and non-English characters show up correctly.</li>
-      <li><b>Computer status:</b> battery, processor use, memory, disk space and git status are shown in the side panel. (Git is the tool that tracks changes to your code.)</li>
-      <li><b>Finds your project commands:</b> it recognises projects made with Rust, Python, Node, Go, Docker, Make, CMake and Just, and lists the things you can run.</li>
-      <li><b>Folders, bookmarks and search:</b> find folders by typing part of the name, pin the ones you use often, copy text to your clipboard and open files in their usual app.</li>
-      <li><b>Safe to close:</b> if something crashes, tman puts your terminal back the way it was.</li>
-    </ul>
+  <h2 id="keys">Keys</h2>
+  <div class="scroll"><table class="keys">
+    <tr><td><code>Shift+S</code></td><td>switch shell / HUD</td></tr>
+    <tr><td><code>h</code></td><td>hide or show HUD</td></tr>
+    <tr><td><code>Ctrl+T</code> <code>Ctrl+W</code></td><td>new / close tab</td></tr>
+    <tr><td><code>Ctrl+←</code> <code>Ctrl+→</code></td><td>previous / next tab</td></tr>
+    <tr><td><code>↑ ↓</code> <code>j k</code></td><td>move</td></tr>
+    <tr><td><code>Enter</code></td><td>select, or cd into folder</td></tr>
+    <tr><td><code>← →</code></td><td>back / open</td></tr>
+    <tr><td><code>/</code></td><td>search list</td></tr>
+    <tr><td><code>b</code> <code>d</code></td><td>add / remove bookmark</td></tr>
+    <tr><td><code>Space</code></td><td>stage or unstage file</td></tr>
+    <tr><td><code>.</code></td><td>toggle hidden files</td></tr>
+    <tr><td><code>v</code> <code>y</code></td><td>copy mode / copy lines</td></tr>
+    <tr><td><code>Esc</code></td><td>clear, close, leave</td></tr>
+    <tr><td><code>Ctrl+C</code></td><td>quit</td></tr>
+  </table></div>
+  <p class="muted">Apple’s Terminal grabs <code>Ctrl+Space</code>, so stick with <code>Shift+S</code>. Turn on “Use Option as Meta key” for Alt shortcuts.</p>
 
-    <h2 id="how-it-works">How it works</h2>
-<pre><code>┌──────────────────────────────────────────────────┐
-│  tman · NAV    ~/projects/myapp   ⎇ main +2 ~1  │  top bar
-├──────────────────────────────────────────────────│
-│  1 zsh                                           │  tabs
-├─────────────────────────┬────────────────────────│
-│                         │  MENU · FOCUS          │
-│   your terminal         │  ▸ Navigate            │
-│   (vim, htop, fzf…)     │  * Bookmarks           │
-│                         │  ↺ History             │
-│                         │  ⌕ Search              │
-│                         │  ⎇ Git                 │
-│                         │  ▶ Run                 │
-├─────────────────────────┴────────────────────────│
-│  S Switch  h Menu  v Copy  Ctrl+T New tab  …     │  shortcuts
-└──────────────────────────────────────────────────┘</code></pre>
-    <ul>
-      <li>The left side is a normal terminal, running the zsh shell (the program that reads your commands).</li>
-      <li>The right side is the menu. This is where you move around and pick actions.</li>
-      <li>Press <code>Shift+S</code> to choose which side your keyboard controls.</li>
-      <li>Press <code>h</code> to hide the menu when you want the terminal to use the full width, and again to bring it back.</li>
-    </ul>
+  <h2>Popup mode</h2>
+  <p class="muted">A single panel that opens, picks, and closes. Works in bash, fish and zsh, and on Linux.</p>
+  <pre><code>tman --overlay</code></pre>
 
-    <h2 id="keys">Keys</h2>
+  <footer>
+    <a href="https://github.com/IamShreshth">@IamShreshth</a> &middot; <a href="https://github.com/IamShreshth/Tman">source</a> &middot; <a href="https://github.com/IamShreshth/Tman/issues">report a bug</a>
+  </footer>
 
-    <h3>Anywhere</h3>
-    <div class="scroll"><table>
-      <thead><tr><th>Key</th><th>What it does</th></tr></thead>
-      <tbody>
-        <tr><td><code>Shift+S</code></td><td>Switch between the terminal and the menu</td></tr>
-        <tr><td><code>h</code></td><td>Hide or show the menu</td></tr>
-        <tr><td><code>Ctrl+T</code></td><td>Open a new terminal tab</td></tr>
-        <tr><td><code>Ctrl+W</code></td><td>Close the current tab</td></tr>
-        <tr><td><code>Ctrl+←</code> <code>Ctrl+→</code></td><td>Go to the previous or next tab (while in the menu)</td></tr>
-      </tbody>
-    </table></div>
-
-    <h3>When you are in the terminal</h3>
-    <div class="scroll"><table>
-      <thead><tr><th>Key</th><th>What it does</th></tr></thead>
-      <tbody>
-        <tr><td>Any key</td><td>Goes straight to your terminal, just like normal</td></tr>
-        <tr><td><code>PageUp</code> <code>PageDown</code></td><td>Scroll back through earlier output (only when you are at the prompt)</td></tr>
-      </tbody>
-    </table></div>
-
-    <h3>When you are in the menu</h3>
-    <div class="scroll"><table>
-      <thead><tr><th>Key</th><th>Where</th><th>What it does</th></tr></thead>
-      <tbody>
-        <tr><td><code>↑</code> <code>↓</code> or <code>j</code> <code>k</code></td><td>Lists</td><td>Move up and down</td></tr>
-        <tr><td><code>Enter</code></td><td>Everywhere</td><td>Choose the highlighted item, or move your terminal into that folder</td></tr>
-        <tr><td><code>→</code></td><td>Folder list</td><td>Open the highlighted folder</td></tr>
-        <tr><td><code>←</code> <code>Backspace</code></td><td>Sub-menus</td><td>Go back, or up one folder</td></tr>
-        <tr><td><code>b</code></td><td>Menu, folders</td><td>Bookmark this folder</td></tr>
-        <tr><td><code>d</code> or <code>x</code></td><td>Bookmarks</td><td>Remove the highlighted bookmark</td></tr>
-        <tr><td><code>Space</code></td><td>Changed files (git)</td><td>Add or remove the file from your next save (stage or unstage)</td></tr>
-        <tr><td><code>Q</code></td><td>Folder list</td><td>Move your terminal into the folder you are looking at</td></tr>
-        <tr><td><code>Tab</code></td><td>Folders, project commands</td><td>Show more things you can do with the item</td></tr>
-        <tr><td><code>/</code></td><td>Lists</td><td>Search the list by typing</td></tr>
-        <tr><td><code>.</code></td><td>Folder list</td><td>Show or hide hidden files</td></tr>
-        <tr><td><code>m</code></td><td>Sub-menus</td><td>Back to the main menu</td></tr>
-        <tr><td><code>C</code></td><td>Everywhere</td><td>Move your terminal to the folder the menu is showing</td></tr>
-        <tr><td><code>v</code></td><td>Everywhere</td><td>Start copy mode, to copy text from the terminal</td></tr>
-        <tr><td><code>Esc</code></td><td>Everywhere</td><td>Clear a search, close a popup, or leave</td></tr>
-        <tr><td><code>Ctrl+C</code> <code>Ctrl+D</code></td><td>Everywhere</td><td>Quit tman</td></tr>
-      </tbody>
-    </table></div>
-
-    <h3>Copy mode</h3>
-    <div class="scroll"><table>
-      <thead><tr><th>Key</th><th>What it does</th></tr></thead>
-      <tbody>
-        <tr><td><code>↑</code> <code>↓</code></td><td>Move the highlighted line</td></tr>
-        <tr><td><code>v</code></td><td>Mark where your selection starts</td></tr>
-        <tr><td><code>y</code></td><td>Copy the selected lines to your clipboard</td></tr>
-        <tr><td><code>PageUp</code> <code>PageDown</code></td><td>Scroll back through earlier output</td></tr>
-        <tr><td><code>Esc</code> or <code>q</code></td><td>Leave copy mode</td></tr>
-      </tbody>
-    </table></div>
-
-    <p class="note">
-      Some Mac terminals, especially the built-in Terminal app, take <code>Ctrl+Space</code> for
-      themselves, so tman never sees it. Stick with <code>Shift+S</code>, or pick another key in your
-      <a href="#config">settings</a>, for example <code>toggle_key = "alt+space"</code>. In the Terminal app,
-      also turn on "Use Option as Meta key" (Preferences → Profiles → Keyboard) so shortcuts that use
-      the <code>Alt</code> key work.
-    </p>
-
-    <h2 id="overlay">Quick popup mode</h2>
-    <p>
-      <code>--overlay</code> is how tman used to work: a single panel appears over your terminal, you pick
-      something, and tman closes and hands the command back to your terminal to run.
-    </p>
-    <pre><code>tman --overlay</code></pre>
-    <p>It works in bash, fish and zsh, on any system where tman runs. It is handy for:</p>
-    <ul>
-      <li>Setting up a keyboard shortcut that pops tman up quickly.</li>
-      <li>Linux, where the full version is not ready yet.</li>
-      <li>Scripts that need to ask you to pick an option.</li>
-    </ul>
-
-    <h2 id="config">Settings</h2>
-    <p>
-      Settings live in a text file at <code>~/.config/tman/config.toml</code>. Run
-      <code>tman config-path</code> to see where it is, or <code>tman default-config</code> to see the
-      standard settings.
-    </p>
-<pre><code>bookmarks = []
-
-[ui]
-animations = true       # slide the side panel in
-preview = true          # show a preview inside the menu
-show_hidden = false     # show hidden files
-accent = "cyan"         # colour: cyan|blue|green|magenta|yellow|red|orange|purple|pink|peach|teal|white|#hex
-
-[shell]
-editor = ""             # which editor to open files in (empty = your default)
-toggle_key = "shift+s"  # key that switches between terminal and menu
-                        # examples: "shift+s" | "alt+space" | "ctrl+backslash" | "f1"
-
-[safety]
-confirm_destructive = true   # ask before doing anything that deletes</code></pre>
-
-    <h2 id="requirements">What you need</h2>
-    <div class="scroll"><table>
-      <tbody>
-        <tr><th>Computer</th><td>A Mac (Apple Silicon or Intel)</td></tr>
-        <tr><th>Shell</th><td>zsh 5.0 or newer (the Mac default)</td></tr>
-        <tr><th>Terminal app</th><td>Almost any works. Full colour is a bonus.</td></tr>
-        <tr><th>To build it yourself</th><td>Rust 1.70 or newer, with Cargo</td></tr>
-      </tbody>
-    </table></div>
-
-    <h2 id="shell-integration">Connecting to your shell</h2>
-    <p>A small line in your zsh settings lets tman:</p>
-    <ul>
-      <li>Know which folder you are in, so the menu follows when you change folders.</li>
-      <li>Know when your terminal is ready for the next command.</li>
-      <li>Refresh its git and file info after each command finishes.</li>
-    </ul>
-    <p>The installer adds this for you. If you install by hand, add it to <code>~/.zshrc</code> yourself:</p>
-    <pre><code>eval "$(tman init zsh)"</code></pre>
-
-    <h2 id="uninstall">Uninstall</h2>
-<pre><code>rm -f ~/.local/bin/tman ~/.cargo/bin/tman
-rm -rf ~/.config/tman</code></pre>
-    <p>Then delete the line <code>eval "$(tman init zsh)"</code> from your <code>~/.zshrc</code> file.</p>
-
-    <h2 id="macos">Install on a Mac</h2>
-    <h3>Easiest: one command</h3>
-    <p>
-      It works out whether your Mac is Apple Silicon or Intel, installs tman, signs it so macOS does not
-      show a security warning, and updates <code>~/.zshrc</code> for you.
-    </p>
-    <pre><code>curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash
-source ~/.zshrc</code></pre>
-
-    <h3>Build it yourself with Homebrew and Cargo</h3>
-<pre><code># 1. Get Apple's developer tools and Rust
-xcode-select --install 2>/dev/null || true
-brew install rust   # or: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# 2. Build and install tman
-cargo install --git https://github.com/IamShreshth/Tman.git --locked
-
-# 3. Connect it to zsh
-echo 'eval "$(tman init zsh)"' &gt;&gt; ~/.zshrc &amp;&amp; source ~/.zshrc</code></pre>
-
-    <h3>Download the code and build it</h3>
-<pre><code>git clone https://github.com/IamShreshth/Tman.git
-cd Tman
-./files/install.sh</code></pre>
-    <p>Copying text and opening files in their usual app work on a Mac with nothing extra to install.</p>
-
-    <h2 id="linux">Linux</h2>
-    <p>
-      The full version (terminal + menu) is not on Linux yet, but it is planned for a later release.
-      The <a href="#overlay">quick popup mode</a> already works on Linux:
-    </p>
-    <pre><code>tman --overlay</code></pre>
-    <p>You can follow progress on the <code>linux</code> branch in the repository.</p>
-
-    <footer>
-      MIT licensed, which means free to use and change. To help build tman, see <code>CONTRIBUTING.md</code> in the <a href="https://github.com/IamShreshth/Tman">repository</a>.
-    </footer>
-  </main>
-
-</div>
+</main>
 
 <script>
   var root = document.documentElement;
-  var btn = document.getElementById("theme");
   if (!root.getAttribute("data-theme")) {
     root.setAttribute("data-theme", window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
   }
-  btn.addEventListener("click", function () {
-    var next = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-    root.setAttribute("data-theme", next);
+  document.getElementById("theme").addEventListener("click", function () {
+    root.setAttribute("data-theme", root.getAttribute("data-theme") === "dark" ? "light" : "dark");
   });
+  var copy = document.getElementById("copy");
+  copy.addEventListener("click", function () {
+    var text = document.getElementById("cmd").textContent;
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(text).then(function () {
+        copy.textContent = "copied";
+        setTimeout(function () { copy.textContent = "copy"; }, 1500);
+      });
+    }
+  });
+
+  (function () {
+    var demo = document.getElementById('demo');
+    if (!demo) return;
+    var $ = function (id) { return document.getElementById(id); };
+    var main = ['Navigate', 'Bookmarks', 'History', 'Search', 'Git', 'Run', 'Ports', 'Theme'];
+    var icons = { Navigate: '▸', Bookmarks: '✱', History: '↺', Search: '⌕', Git: '⎇', Run: '▶', Ports: '◉', Theme: '#' };
+    var data = {
+      Navigate: ['..', 'projects', 'Documents', 'Downloads', 'Desktop'],
+      Bookmarks: ['~/projects', '~/Documents'],
+      History: ['cargo run', 'git status', 'ls'],
+      Search: ['main.rs', 'README.md', 'Cargo.toml'],
+      Git: ['⎇ main', 'M src/main.rs', 'A README.md'],
+      Run: ['cargo run', 'cargo test', 'cargo build'],
+      Ports: [':3000  node', ':8080  python'],
+      Theme: ['cyan', 'magenta', 'green', 'orange']
+    };
+    var colors = { cyan: '#22d3ee', magenta: '#e879f9', green: '#4ade80', orange: '#fb923c' };
+    var st = { focus: 'hud', hud: true, menu: null, i: 0, path: '~', lines: [], input: '' };
+
+    function esc(t) { return String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+    function prompt() { return st.path + ' $ '; }
+
+    function cd(p) { st.lines.push(prompt() + 'cd ' + p); st.path = p; }
+    function run(cmd) {
+      cmd = cmd.trim();
+      st.lines.push(prompt() + cmd);
+      if (!cmd) { st.lines.pop(); return; }
+      var out = null, w = cmd.split(/\s+/)[0];
+      if (cmd === 'clear') { st.lines = []; return; }
+      if (cmd === 'ls') out = 'projects  Documents  Downloads  Desktop';
+      else if (cmd === 'pwd') out = st.path;
+      else if (cmd === 'cargo run' || cmd === 'cargo build') out = 'Finished dev [unoptimized]';
+      else if (cmd === 'cargo test') out = 'test result: ok. 3 passed';
+      else if (cmd === 'git status') out = 'On branch main';
+      else if (w === 'cd') { st.lines.pop(); var t = cmd.slice(3).trim() || '~'; cd(t); return; }
+      else out = 'zsh: command not found: ' + w;
+      st.lines.push(out);
+    }
+
+    function up(p) { if (p === '~') return p; var k = p.lastIndexOf('/'); return k < 1 ? '~' : p.slice(0, k); }
+
+    function activate() {
+      if (st.menu === null) { st.menu = main[st.i]; st.i = 0; return; }
+      var item = data[st.menu][st.i];
+      if (st.menu === 'Navigate') cd(item === '..' ? up(st.path) : (st.path === '~' ? '~/' : st.path + '/') + item);
+      else if (st.menu === 'Bookmarks') cd(item);
+      else if (st.menu === 'History' || st.menu === 'Run') run(item);
+      else if (st.menu === 'Theme') demo.style.setProperty('--c', colors[item]);
+    }
+    function back() { if (st.menu !== null) { st.i = Math.max(0, main.indexOf(st.menu)); st.menu = null; } }
+
+    function render() {
+      var shellOn = st.focus === 'shell';
+      $('d-mode').textContent = 'tman · ' + (shellOn ? 'TERM' : 'NAV');
+      $('d-path').textContent = st.path;
+      $('d-shell').className = 'box shell' + (shellOn ? ' c' : '');
+      var shown = st.lines.slice(-11).map(esc).join('\n');
+      $('d-term').innerHTML = (shown ? shown + '\n' : '') + esc(prompt() + st.input) + '<span class="cur"></span>';
+      $('d-hud').className = 'box hud' + (st.hud ? '' : ' off') + (shellOn ? '' : ' c');
+      $('d-row').className = 'row' + (st.hud ? '' : ' solo');
+      $('d-hudlabel').textContent = 'HUD · ' + (shellOn ? 'IDLE' : 'FOCUS');
+      $('d-actions').className = 'box' + (shellOn ? '' : ' c');
+      $('d-title').textContent = st.menu === null ? 'ACTIONS' : st.menu.toUpperCase();
+      var list = st.menu === null ? main : data[st.menu];
+      $('d-list').innerHTML = list.map(function (t, n) {
+        var on = !shellOn && n === st.i;
+        var ic = st.menu === null ? '<span class="ic">&nbsp;&nbsp;' + icons[t] + '</span>' : '';
+        return '<div class="item' + (on ? ' sel' : '') + '" data-i="' + n + '">' + (on ? '❯ ' : '&nbsp;&nbsp;') + (on && st.menu === null ? '▸ ' : ic) + esc(t) + '</div>';
+      }).join('');
+    }
+
+    demo.addEventListener('keydown', function (e) {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      var k = e.key, handled = true;
+      if (k === 'S') {
+        if (!st.hud) st.hud = true;
+        st.focus = st.focus === 'hud' ? 'shell' : 'hud';
+      } else if (st.focus === 'shell') {
+        if (k === 'Enter') { run(st.input); st.input = ''; }
+        else if (k === 'Backspace') st.input = st.input.slice(0, -1);
+        else if (k.length === 1) st.input += k;
+        else handled = false;
+      } else {
+        var n = (st.menu === null ? main : data[st.menu]).length;
+        if (k === 'ArrowDown' || k === 'j') st.i = (st.i + 1) % n;
+        else if (k === 'ArrowUp' || k === 'k') st.i = (st.i - 1 + n) % n;
+        else if (k === 'Enter' || (k === 'ArrowRight' && st.menu === null)) activate();
+        else if (k === 'ArrowLeft' || k === 'Backspace' || k === 'Escape' || k === 'm') back();
+        else if (k === 'h') { st.hud = false; st.focus = 'shell'; }
+        else handled = false;
+      }
+      if (handled) { e.preventDefault(); render(); }
+    });
+
+    $('d-list').addEventListener('click', function (e) {
+      var el = e.target.closest('.item');
+      if (!el) return;
+      st.focus = 'hud'; st.i = +el.getAttribute('data-i'); activate(); render(); demo.focus();
+    });
+    $('d-shell').addEventListener('click', function () { st.focus = 'shell'; render(); demo.focus(); });
+    demo.addEventListener('mousedown', function () { demo.focus(); });
+    render();
+  })();
 </script>
 </body>
 </html>
