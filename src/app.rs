@@ -301,7 +301,13 @@ impl App {
         }
     }
     pub fn follow_shell_cwd(&mut self, cwd: PathBuf) {
-        if !cwd.is_absolute() || !cwd.is_dir() || cwd == self.cwd {
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return;
+        }
+        // The embedded shell is now really in `cwd`: commands no longer need a `cd -- … &&` prefix,
+        // and `Q` must compare against this directory, not the one tman was launched from.
+        self.start_cwd = cwd.clone();
+        if cwd == self.cwd {
             return;
         }
         self.cwd = cwd;
@@ -623,7 +629,7 @@ impl App {
     }
 }
 
-fn clipboard() -> Option<&'static str> {
+pub fn clipboard() -> Option<&'static str> {
     let path = std::env::var_os("PATH")?;
     [("pbcopy", "pbcopy"), ("wl-copy", "wl-copy"), ("xclip", "xclip -selection clipboard"), ("xsel", "xsel -b -i")]
         .into_iter()
@@ -674,5 +680,16 @@ mod tests {
         app.refresh_after_shell_command();
         app.follow_shell_cwd(cwd.join("missing-tman-test-directory"));
         assert_eq!(app.cwd, cwd);
+    }
+
+    #[test]
+    fn commands_are_not_prefixed_with_cd_after_the_shell_moved_there() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.cfg.safety.confirm_destructive = false;
+        let cwd = std::env::temp_dir();
+        app.follow_shell_cwd(cwd.clone());
+        assert_eq!(app.start_cwd, cwd);
+        app.emit(Cmd::run("ls"));
+        assert_eq!(app.take_action(), Action::Run("ls".into()));
     }
 }

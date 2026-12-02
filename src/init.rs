@@ -42,27 +42,76 @@ tman() {
   fi
 }"#.into()),
         "bash" => Some(r#"# tman bash integration: eval "$(tman init bash)"
+# Inside a tman session, report cwd / prompt / command status so the HUD can follow the shell.
+if [[ -n ${TMAN_SESSION:-} && -z ${_TMAN_HOOKED:-} ]]; then
+  _TMAN_HOOKED=1
+  _tman_osc_precmd() {
+    local exit_status=$?
+    local uri_path=${PWD//\%/%25}
+    uri_path=${uri_path// /%20}
+    printf '\e]7;file://%s\a' "$uri_path"
+    printf '\e]133;D;%d\a' "$exit_status"
+    printf '\e]133;A\a'
+    return "$exit_status"
+  }
+  if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    PROMPT_COMMAND=(_tman_osc_precmd "${PROMPT_COMMAND[@]}")
+  else
+    PROMPT_COMMAND="_tman_osc_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
+  fi
+  PS0=$'\e]133;B\a'"${PS0:-}"
+fi
 tman() {
-  if [[ $# -eq 0 || "$1" == "ui" ]]; then
+  if [[ $# -eq 0 || "$1" == "ui" || "$1" == "--overlay" ]]; then
     local hist out mode cmd
     hist=$(mktemp "${TMPDIR:-/tmp}/tman.XXXXXX") || return
     history -a; HISTTIMEFORMAT= history | sed 's/^ *[0-9]* *//' > "$hist"
-    out=$(TMAN_HISTORY_FILE="$hist" command tman --overlay)
+    if [[ "$1" == "--overlay" ]]; then
+      out=$(TMAN_HISTORY_FILE="$hist" command tman --overlay)
+    else
+      out=$(TMAN_HISTORY_FILE="$hist" command tman ui)
+    fi
     rm -f "$hist"
     if [[ -n $out ]]; then
+      mode=${out%%:*}
       cmd=${out#*:}
-      eval "$cmd"
+      if [[ $mode == x ]]; then
+        eval "$cmd"
+      else
+        # bash cannot pre-fill the prompt from a function: keep it one Up-arrow away instead of running it.
+        history -s -- "$cmd"
+        printf 'tman: press \xe2\x86\x91 to edit: %s\n' "$cmd"
+      fi
     fi
   else
     command tman "$@"
   fi
 }"#.into()),
         "fish" => Some(r#"# tman fish integration: tman init fish | source
+# Inside a tman session, report cwd / prompt / command status so the HUD can follow the shell.
+if set -q TMAN_SESSION; and not set -q _TMAN_HOOKED
+  set -g _TMAN_HOOKED 1
+  function _tman_osc_prompt --on-event fish_prompt
+    set -l exit_status $status
+    set -l uri_path (string replace -a '%' '%25' -- $PWD | string replace -a ' ' '%20')
+    printf '\e]7;file://%s\a' $uri_path
+    printf '\e]133;D;%d\a' $exit_status
+    printf '\e]133;A\a'
+  end
+  function _tman_osc_preexec --on-event fish_preexec
+    printf '\e]133;B\a'
+  end
+end
 function tman
-  if test (count $argv) -eq 0; or test "$argv[1]" = "ui"
+  if test (count $argv) -eq 0; or test "$argv[1]" = "ui"; or test "$argv[1]" = "--overlay"
     set -l hist (mktemp (set -q TMPDIR; and echo $TMPDIR; or echo /tmp)/tman.XXXXXX); or return
     builtin history > "$hist" 2>/dev/null
-    set -l out (TMAN_HISTORY_FILE="$hist" command tman --overlay)
+    set -l out
+    if test (count $argv) -gt 0; and test "$argv[1]" = "--overlay"
+      set out (TMAN_HISTORY_FILE="$hist" command tman --overlay)
+    else
+      set out (TMAN_HISTORY_FILE="$hist" command tman ui)
+    end
     rm -f "$hist"
     if test -n "$out"
       set -l mode (string split -m 1 : -- "$out")[1]
@@ -101,12 +150,17 @@ mod tests {
         assert!(zsh.contains(r"printf '\e]133;A\a'"));
         assert!(zsh.contains(r"printf '\e]133;B\a'"));
         assert!(bash.contains("tman()"));
+        assert!(bash.contains("command tman ui"));
         assert!(bash.contains("command tman --overlay"));
-        assert!(!bash.contains("_tman_osc_"));
+        assert!(bash.contains("_tman_osc_precmd"));
+        assert!(bash.contains(r"PS0=$'\e]133;B\a'"));
         assert!(bash.contains("eval \"$cmd\""));
+        assert!(bash.contains("history -s -- \"$cmd\""));
         assert!(fish.contains("function tman"));
+        assert!(fish.contains("command tman ui"));
         assert!(fish.contains("command tman --overlay"));
-        assert!(!fish.contains("_tman_osc_"));
+        assert!(fish.contains("--on-event fish_prompt"));
+        assert!(fish.contains("--on-event fish_preexec"));
         assert!(fish.contains("commandline -r -- \"$cmd\""));
         assert!(!zsh.contains("bindkey"));
         assert!(!bash.contains("bind -x"));

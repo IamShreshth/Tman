@@ -67,6 +67,13 @@ impl ToggleKey {
     pub fn matches(&self, event: KeyEvent) -> bool {
         event.code == self.code && event.modifiers == self.modifiers
     }
+
+    /// A toggle such as `shift+s` is also an ordinary character, so it can never be typed into the
+    /// embedded shell (e.g. a capital S in a commit message flips focus to the HUD).
+    pub fn steals_typing(&self) -> bool {
+        matches!(self.code, KeyCode::Char(_))
+            && !self.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    }
 }
 
 pub fn encode_key(event: KeyEvent, application_cursor: bool) -> Vec<u8> {
@@ -251,6 +258,20 @@ mod tests {
 
         let control_backslash = ToggleKey::parse("ctrl+backslash").unwrap();
         assert!(control_backslash.matches(key(KeyCode::Char('4'), KeyModifiers::CONTROL)));
+
+        // crossterm reports the NUL byte terminals send for Ctrl+Space as Char(' ') + CONTROL.
+        let control_space = ToggleKey::parse("ctrl+space").unwrap();
+        assert!(control_space.matches(key(KeyCode::Char(' '), KeyModifiers::CONTROL)));
+        assert!(!control_space.matches(key(KeyCode::Char(' '), KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn flags_toggle_keys_that_collide_with_typing() {
+        assert!(ToggleKey::parse("shift+s").unwrap().steals_typing());
+        assert!(ToggleKey::parse("x").unwrap().steals_typing());
+        assert!(!ToggleKey::parse("ctrl+space").unwrap().steals_typing());
+        assert!(!ToggleKey::parse("alt+s").unwrap().steals_typing());
+        assert!(!ToggleKey::parse("f12").unwrap().steals_typing());
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub struct ShellPane {
     reader_closed: bool,
     reader_closed_at: Option<Instant>,
     prompt_ready: bool,
+    /// True once the shell has emitted any OSC 133 marker, i.e. tman's prompt hooks are loaded.
+    hooks_seen: bool,
 }
 
 impl ShellPane {
@@ -98,6 +100,7 @@ impl ShellPane {
             reader_closed: false,
             reader_closed_at: None,
             prompt_ready: false,
+            hooks_seen: false,
         })
     }
 
@@ -174,9 +177,16 @@ impl ShellPane {
                 events.push(ShellEvent::Cwd(path));
             }
             ReaderEvent::Cwd(_) => {}
-            ReaderEvent::PromptReady => self.prompt_ready = true,
-            ReaderEvent::CommandStarted => self.prompt_ready = false,
+            ReaderEvent::PromptReady => {
+                self.hooks_seen = true;
+                self.prompt_ready = true;
+            }
+            ReaderEvent::CommandStarted => {
+                self.hooks_seen = true;
+                self.prompt_ready = false;
+            }
             ReaderEvent::CommandFinished(status) => {
+                self.hooks_seen = true;
                 events.push(ShellEvent::CommandFinished(status));
             }
         }
@@ -263,8 +273,15 @@ impl ShellPane {
         self.exited.is_some()
     }
 
+    /// Whether the shell is sitting at its prompt. Without tman's prompt hooks (e.g. the user's rc
+    /// file does not eval `tman init`), there are no markers to go by, so fall back to "not running a
+    /// full-screen program" instead of refusing input forever.
     pub fn prompt_ready(&self) -> bool {
-        self.prompt_ready
+        if self.hooks_seen {
+            self.prompt_ready
+        } else {
+            !self.is_exited() && !self.with_screen(vt100::Screen::alternate_screen)
+        }
     }
 
     pub fn exit_code(&self) -> Option<u32> {
@@ -569,6 +586,49 @@ mod tests {
         let earlier = shell.with_screen(|screen| screen.contents());
         assert_ne!(bottom, earlier);
         assert!(!shell.copy_lines(0, 1).is_empty());
+    }
+
+    #[test]
+    fn prompt_ready_falls_back_to_true_when_shell_hooks_are_missing() {
+        let mut shell = ShellPane::with_shell(Path::new("/"), 24, 80, "/bin/sh".into()).unwrap();
+        // Plain sh never prints OSC 133 markers; tman must still be able to send commands to it.
+        shell.wait_for_output(Duration::from_millis(50)).unwrap();
+        assert!(shell.prompt_ready());
+        shell.write_input(b"printf '\\033[?1049h'\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && shell.prompt_ready() {
+            shell.wait_for_output(Duration::from_millis(25)).unwrap();
+        }
+        assert!(!shell.prompt_ready(), "a full-screen program must not count as an idle prompt");
+    }
+
+    #[test]
+    fn bash_integration_reports_cwd_and_command_status_inside_a_session() {
+        if !Path::new("/bin/bash").exists() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("tman-bash-hooks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("init.bash");
+        std::fs::write(&script, crate::init::script("bash").unwrap()).unwrap();
+        let mut shell = ShellPane::with_shell(Path::new("/"), 24, 80, "/bin/bash".into()).unwrap();
+        let input = format!(
+            "unset _TMAN_HOOKED; source '{}'\rcd '{}'; false\r",
+            script.display(),
+            dir.display()
+        );
+        shell.write_input(input.as_bytes()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        while Instant::now() < deadline
+            && !events.iter().any(|event| matches!(event, ShellEvent::CommandFinished(1)))
+        {
+            events.extend(shell.wait_for_output(Duration::from_millis(25)).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(events.iter().any(|event| matches!(event, ShellEvent::Cwd(path) if *path == dir)));
+        assert!(events.iter().any(|event| matches!(event, ShellEvent::CommandFinished(1))));
+        assert!(shell.prompt_ready());
     }
 
     #[test]

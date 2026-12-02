@@ -18,7 +18,7 @@
 </div>
 
 `tman` launches a **persistent shell session** side-by-side with an interactive navigation HUD in a single terminal window.  
-The shell tab is a real, fully-featured zsh process — you can run `vim`, `htop`, `fzf`, `less`, or any other program in it, and tman stays out of the way.  Press the toggle key (`Shift+S` by default) to flip focus between the shell and the HUD without leaving the terminal.
+The shell tab is a real, fully-featured shell (zsh, bash or fish) — you can run `vim`, `htop`, `fzf`, `less`, or any other program in it, and tman stays out of the way.  Anything you pick in the HUD runs **in that shell, without closing tman**. Press the toggle key (`Ctrl+Space` on Linux, `Shift+S` on macOS) to flip focus between the shell and the HUD.
 
 > **Legacy `--overlay` mode** — if you just want the old-style ephemeral popup overlay that exits and runs a command, pass `--overlay`:  
 > `tman --overlay`  
@@ -35,7 +35,8 @@ curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install
 
 ### 2. Activate
 ```bash
-source ~/.zshrc
+source ~/.zshrc    # zsh (macOS default)
+source ~/.bashrc   # bash (most Linux distros)
 ```
 
 ### 3. Launch
@@ -78,12 +79,14 @@ echo 'eval "$(tman init zsh)"' >> ~/.zshrc && source ~/.zshrc
 
 ## Linux Support
 
-> **Note:** Linux support is coming in a later release. The `--overlay` mode works on Linux today; the full persistent session (`tman ui`) is currently macOS-only (requires zsh + macOS PTY APIs). Watch the [linux branch](https://github.com/IamShreshth/Tman/tree/linux) for progress.
+The persistent session works on Linux with **bash**, **zsh** or **fish**:
 
-For now on Linux, use the overlay mode:
 ```bash
-tman --overlay
+eval "$(tman init bash)"   # in ~/.bashrc (installer does this for you)
+tman                       # shell + HUD, toggle focus with Ctrl+Space
 ```
+
+See [docs/linux.md](docs/linux.md) for clipboard and distro notes.
 
 ---
 
@@ -103,14 +106,14 @@ tman --overlay
 │                         │  ⎇ Git                 │
 │                         │  ▶ Run                 │
 ├─────────────────────────┴────────────────────────│
-│  S Switch  h HUD  v Copy  Ctrl+T New tab  …      │  ← footer
+│  ^Space Switch  h HUD  v Copy  Ctrl+T New tab  … │  ← footer
 └──────────────────────────────────────────────────┘
 ```
 
-- **Left pane** — a real embedded zsh process via PTY. Full alt-screen, mouse, truecolor support.
+- **Left pane** — a real embedded shell (your `$SHELL`: zsh, bash or fish) via PTY. Full alt-screen, mouse, truecolor support.
 - **Right pane (HUD)** — the interactive nav/action panel.
-- Press the **toggle key** (`Shift+S`) to move keyboard focus between panes.
-- Press `h` to hide/show the HUD and give the shell the full width.
+- Press the **toggle key** (`Ctrl+Space` on Linux, `Shift+S` on macOS) to move keyboard focus between panes.
+- Press `h` (HUD focused) to hide/show the HUD and give the shell the full width; the toggle key brings it back.
 
 ---
 
@@ -120,8 +123,8 @@ tman --overlay
 
 | Key | Action |
 | :--- | :--- |
-| `Shift+S` *(default toggle key)* | Switch keyboard focus between Shell and HUD |
-| `h` | Hide / show the HUD panel |
+| `Ctrl+Space` (Linux) / `Shift+S` (macOS) *(default toggle key)* | Switch keyboard focus between Shell and HUD |
+| `h` *(HUD focus)* | Hide / show the HUD panel |
 | `Ctrl+T` | Open a new shell tab |
 | `Ctrl+W` | Close the current shell tab |
 | `Ctrl+←` / `Ctrl+→` | Switch between shell tabs (NAV focus only) |
@@ -130,7 +133,7 @@ tman --overlay
 
 | Key | Action |
 | :--- | :--- |
-| All keys | Forwarded verbatim to the embedded zsh process |
+| All keys | Forwarded verbatim to the embedded shell |
 | `PageUp` / `PageDown` | Scroll the shell's scrollback buffer (at prompt only) |
 
 ### HUD focus (`NAV` mode)
@@ -151,8 +154,9 @@ tman --overlay
 | `m` | Submenus | Return to main menu |
 | `C` | Any (NAV) | `cd` shell to the HUD's current directory |
 | `v` | Any (NAV) | Enter copy mode (select & yank lines from shell) |
-| `Esc` | Any view | Clear search / close modal / exit |
-| `Ctrl+C` / `Ctrl+D` | Any view | Quit tman |
+| `Esc` | Any view | Clear search / close modal; at the top level, focus the shell (never quits the session) |
+| `Ctrl+C` | Any view | Focus the shell (does not quit, so running programs survive) |
+| `q` / `Ctrl+D` | Any view | Quit tman |
 
 ### Copy mode (`COPY` mode)
 
@@ -160,11 +164,11 @@ tman --overlay
 | :--- | :--- |
 | `↑` / `↓` | Move cursor line |
 | `v` | Set anchor (start of selection) |
-| `y` | Copy selected lines to `pbcopy` (macOS clipboard) |
+| `y` | Copy selected lines to the clipboard (`pbcopy`, `wl-copy`, `xclip` or `xsel`) |
 | `PageUp` / `PageDown` | Scroll the shell's scrollback buffer |
 | `Esc` / `q` | Exit copy mode |
 
-> **macOS Ctrl+Space note:** Some terminal emulators on macOS (especially Terminal.app) intercept `Ctrl+Space` before it reaches tman. Use `Shift+S` (the default) or configure `toggle_key = "alt+space"` in `~/.config/tman/config.toml`.
+> **macOS Ctrl+Space note:** macOS binds `Ctrl+Space` to "switch input source", so the macOS default stays `Shift+S`. Note that `Shift+S` then can't be typed as a capital `S` in the shell; to avoid that, disable the macOS shortcut and set `toggle_key = "ctrl+space"`, or pick `"alt+space"` / `"f12"`.
 >
 > **Terminal.app Option/Alt note:** In *Preferences → Profiles → Keyboard*, enable **"Use Option as Meta key"** to send `Alt+…` sequences that tman and embedded CLI tools expect.
 
@@ -180,7 +184,7 @@ tman --overlay
 
 This mode works on **any POSIX shell** (bash, fish, zsh) and **any OS** where the binary runs. Use it for:
 - Shell keybindings that need a quick popup (e.g. bind tman to a hotkey in your shell config)
-- Environments where the persistent session isn't available yet (Linux)
+- Shells other than zsh, bash or fish
 - Scripts that need a one-shot action picker
 
 ---
@@ -202,8 +206,9 @@ accent = "cyan"         # cyan|blue|green|magenta|yellow|red|orange|purple|pink|
 
 [shell]
 editor = ""             # empty = $VISUAL / $EDITOR / vi
-toggle_key = "shift+s"  # switch between shell and HUD focus
-                        # examples: "shift+s" | "alt+space" | "ctrl+backslash" | "f1"
+# toggle_key = "ctrl+space"  # switch between shell and HUD focus
+                             # default: "ctrl+space" (Linux), "shift+s" (macOS)
+                             # examples: "alt+space" | "ctrl+backslash" | "f12"
 
 [safety]
 confirm_destructive = true
@@ -213,13 +218,13 @@ confirm_destructive = true
 
 ## Capabilities
 
-- **Persistent shell session**: a real zsh process runs inside tman; your history, aliases, and functions are all there.
+- **Persistent shell session**: a real zsh/bash/fish process runs inside tman; your history, aliases, and functions are all there, and HUD actions run in it without exiting.
 - **Full alt-screen support**: `vim`, `htop`, `fzf`, `less`, and any TUI app works correctly in the shell pane.
 - **Truecolor & 256-colour fallback**: tman detects `COLORTERM=truecolor` and forwards it to the embedded shell; falls back to xterm-256 palette automatically.
 - **Unicode width-aware rendering**: wide CJK characters, emoji, and combining marks display correctly.
 - **System telemetry**: battery, CPU load, memory, disk, and Git status in the HUD context panel.
 - **Workflow discovery**: auto-detects Rust, Python, Node, Go, Docker, Make, CMake, Just projects and surfaces their runnable targets.
-- **Navigation & actions**: fuzzy directory search, bookmark pinning, clipboard export (`pbcopy` on macOS), and desktop app opening (`open` on macOS).
+- **Navigation & actions**: fuzzy directory search, bookmark pinning, clipboard export (`pbcopy` / `wl-copy` / `xclip` / `xsel`), and desktop app opening (`open` / `xdg-open`).
 - **Robustness**: panic hook + drop guard restore the terminal on every exit path; dead PTY is detected and reported cleanly.
 
 ---
@@ -228,12 +233,10 @@ confirm_destructive = true
 
 | Component | Requirement |
 | :--- | :--- |
-| **Operating System** | macOS (Apple Silicon arm64 & Intel x86_64) |
-| **Shell** | zsh v5.0+ |
+| **Operating System** | macOS (Apple Silicon arm64 & Intel x86_64), Linux (x86_64 & aarch64) |
+| **Shell** | zsh 5.0+, bash 4.4+, or fish 3.0+ (other shells: `--overlay`) |
 | **Terminal emulator** | Any that supports xterm-256color; truecolor optional |
 | **Build Toolchain** | Rust 1.70+ and Cargo (only when building from source) |
-
-> Linux support (full persistent session) is planned. See the [linux branch](https://github.com/IamShreshth/Tman/tree/linux) and [linux.md](docs/linux.md).
 
 ---
 
@@ -245,8 +248,9 @@ The shell hook wires up:
 - Command-finished notification (HUD refreshes git/file state after each command)
 
 ```bash
-# Add to ~/.zshrc:
-eval "$(tman init zsh)"
+eval "$(tman init zsh)"     # ~/.zshrc
+eval "$(tman init bash)"    # ~/.bashrc
+tman init fish | source     # ~/.config/fish/config.fish
 ```
 
 ---
@@ -256,7 +260,7 @@ eval "$(tman init zsh)"
 ### Single-step (recommended)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/IamShreshth/Tman/main/files/install.sh | bash
-source ~/.zshrc
+source ~/.zshrc   # or: source ~/.bashrc
 ```
 
 ### Cargo
@@ -281,7 +285,7 @@ rm -f ~/.local/bin/tman ~/.cargo/bin/tman
 rm -rf ~/.config/tman
 ```
 
-Remove the `eval "$(tman init zsh)"` line from your `~/.zshrc`.
+Remove the `eval "$(tman init …)"` line from your `~/.zshrc` / `~/.bashrc` (or the `tman init fish` line from your fish config).
 
 ---
 

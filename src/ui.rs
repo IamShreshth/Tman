@@ -78,6 +78,13 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
     let mut app = App::new(cfg, std::env::current_dir()?);
     let toggle_key = ToggleKey::parse(&app.cfg.shell.toggle_key)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid shell.toggle_key: {error}")))?;
+    if !overlay_mode && toggle_key.steals_typing() && app.cfg.shell.toggle_key != crate::config::default_toggle_key() {
+        app.notice = Some(format!(
+            "toggle_key \"{}\" also eats that letter in the shell; set toggle_key = \"ctrl+space\" in {}",
+            app.cfg.shell.toggle_key,
+            crate::config::path().display()
+        ));
+    }
     let mut session_mode = SessionMode::Nav;
     let mut hud_visible = true;
     let mut shells = if overlay_mode {
@@ -191,7 +198,10 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                     copy_mode = None;
                     session_mode = match session_mode {
                         SessionMode::Nav => SessionMode::Shell,
-                        SessionMode::Shell => SessionMode::Nav,
+                        SessionMode::Shell => {
+                            hud_visible = true;
+                            SessionMode::Nav
+                        }
                     };
                 }
 
@@ -234,7 +244,8 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                     && !k.modifiers.contains(KeyModifiers::CONTROL)
                     && k.code == KeyCode::Char('h')
                     && app.overlay.is_none()
-                    && (!hud_visible || (session_mode == SessionMode::Nav && !app.searching)) =>
+                    && session_mode == SessionMode::Nav
+                    && !app.searching =>
                 {
                     hud_visible = !hud_visible;
                     session_mode = if hud_visible {
@@ -325,6 +336,9 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                 Event::Key(k) if session_mode == SessionMode::Nav && k.kind == KeyEventKind::Press => {
                     let action = app.on_key(k);
                     match action {
+                        Action::Quit if is_focus_shell_key(k) => {
+                            session_mode = SessionMode::Shell;
+                        }
                         Action::Run(command) => {
                             send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, true)?;
                         }
@@ -380,22 +394,28 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
 }
 
 fn validate_persistent_environment() -> io::Result<()> {
-    if !cfg!(target_os = "macos") {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "persistent sessions currently require macOS and zsh; use --overlay",
-        ));
-    }
     let shell = std::env::var_os("SHELL")
         .filter(|shell| !shell.is_empty())
         .unwrap_or_else(|| "/bin/zsh".into());
-    if Path::new(&shell).file_name().and_then(|name| name.to_str()) != Some("zsh") {
+    let name = Path::new(&shell).file_name().and_then(|name| name.to_str()).unwrap_or("");
+    if !is_supported_session_shell(name) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "persistent sessions currently support zsh only; use --overlay",
+            format!("persistent sessions support zsh, bash and fish (SHELL is {name:?}); use --overlay"),
         ));
     }
     Ok(())
+}
+
+fn is_supported_session_shell(name: &str) -> bool {
+    matches!(name, "zsh" | "bash" | "fish")
+}
+
+/// Keys that would quit the HUD on their own, but inside a persistent session should only hand focus
+/// back to the shell: a stray Esc or Ctrl+C must not kill every shell tab (and what runs in them).
+fn is_focus_shell_key(key: event::KeyEvent) -> bool {
+    key.code == KeyCode::Esc
+        || (key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'))
 }
 
 fn send_to_shell(
@@ -407,7 +427,7 @@ fn send_to_shell(
 ) -> io::Result<()> {
     if !shell.prompt_ready() || shell.is_exited() {
         app.notice = Some(
-            "Shell prompt is busy or zsh hooks are not loaded; input not sent.".into(),
+            "Shell is busy (a program is running); input not sent.".into(),
         );
         return Ok(());
     }
@@ -934,9 +954,14 @@ fn localize_mouse(mut mouse: MouseEvent, area: Rect) -> MouseEvent {
 }
 
 fn copy_to_clipboard(text: &str) -> io::Result<()> {
-    let mut child = Command::new("pbcopy").stdin(Stdio::piped()).spawn()?;
+    let tool = crate::app::clipboard().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no clipboard tool found (install wl-clipboard, xclip or xsel)")
+    })?;
+    let mut parts = tool.split_whitespace();
+    let program = parts.next().unwrap_or(tool);
+    let mut child = Command::new(program).args(parts).stdin(Stdio::piped()).stdout(Stdio::null()).spawn()?;
     let mut stdin = child.stdin.take().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::BrokenPipe, "pbcopy did not accept standard input")
+        io::Error::new(io::ErrorKind::BrokenPipe, format!("{program} did not accept standard input"))
     })?;
     let write_result = stdin.write_all(text.as_bytes());
     drop(stdin);
@@ -945,7 +970,7 @@ fn copy_to_clipboard(text: &str) -> io::Result<()> {
     if !status.success() {
         return Err(io::Error::new(
             io::ErrorKind::Other,
-            format!("pbcopy exited with status {status}"),
+            format!("{program} exited with status {status}"),
         ));
     }
     Ok(())
@@ -1078,7 +1103,7 @@ fn copy_footer(app: &App) -> Line<'static> {
     }
     Line::from(vec![
         Span::styled(" COPY ", Style::default().fg(Color::Black).bg(accent(app)).add_modifier(Modifier::BOLD)),
-        Span::styled(" ↑↓ select · v anchor · y copy to pbcopy · PgUp/PgDn scroll · Esc cancel", Style::default().fg(DIM)),
+        Span::styled(" ↑↓ select · v anchor · y copy · PgUp/PgDn scroll · Esc cancel", Style::default().fg(DIM)),
     ])
 }
 
@@ -1232,6 +1257,23 @@ mod tests {
         assert!(footer(&app, Color::White, 100, SessionMode::Shell, false)
             .to_string()
             .contains("Hide/show the HUD panel"));
+    }
+
+    #[test]
+    fn persistent_sessions_accept_zsh_bash_and_fish() {
+        assert!(is_supported_session_shell("zsh"));
+        assert!(is_supported_session_shell("bash"));
+        assert!(is_supported_session_shell("fish"));
+        assert!(!is_supported_session_shell("csh"));
+    }
+
+    #[test]
+    fn esc_and_ctrl_c_return_focus_to_the_shell_instead_of_quitting() {
+        use crossterm::event::KeyEvent;
+        assert!(is_focus_shell_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(is_focus_shell_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(!is_focus_shell_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)));
+        assert!(!is_focus_shell_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL)));
     }
 
     #[test]
