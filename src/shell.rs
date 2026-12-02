@@ -733,6 +733,11 @@ mod tests {
             return;
         }
         // No manual `source`: tman injects its hooks into every bash it starts.
+        // Command-line reporting needs PS0 (bash 4.4+); macOS still ships bash 3.2 as /bin/bash.
+        let has_ps0 = std::process::Command::new("/bin/bash")
+            .args(["-c", "(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))"])
+            .status()
+            .is_ok_and(|status| status.success());
         let dir = std::env::temp_dir().join(format!("tman-bash-hooks-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut shell = ShellPane::with_shell(Path::new("/"), 24, 80, "/bin/bash".into()).unwrap();
@@ -742,16 +747,18 @@ mod tests {
         let mut events = Vec::new();
         while Instant::now() < deadline
             && !(events.iter().any(|event| matches!(event, ShellEvent::CommandFinished(1)))
-                && events.iter().any(|event| matches!(event, ShellEvent::CommandLine(_))))
+                && (!has_ps0 || events.iter().any(|event| matches!(event, ShellEvent::CommandLine(_)))))
         {
             events.extend(shell.wait_for_output(Duration::from_millis(25)).unwrap());
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(events.iter().any(|event| matches!(event, ShellEvent::Cwd(path) if *path == dir)));
         assert!(events.iter().any(|event| matches!(event, ShellEvent::CommandFinished(1))));
-        assert!(events.iter().any(
-            |event| matches!(event, ShellEvent::CommandLine(line) if line.starts_with("cd ") && line.ends_with("; false"))
-        ));
+        if has_ps0 {
+            assert!(events.iter().any(
+                |event| matches!(event, ShellEvent::CommandLine(line) if line.starts_with("cd ") && line.ends_with("; false"))
+            ));
+        }
         assert!(shell.prompt_ready());
         assert_eq!(shell.name(), "bash");
     }

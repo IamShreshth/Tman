@@ -502,16 +502,27 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
 /// breaks on EOF/EIO), so check the tty ourselves first and only hand crossterm a zero timeout.
 fn poll_input(tty: &File, timeout: Duration) -> io::Result<Option<bool>> {
     use std::os::unix::io::AsRawFd;
-    let mut fd = libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // Watch the descriptor crossterm reads: stdin when it is a terminal, else /dev/tty.
+    let fd = if unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 { libc::STDIN_FILENO } else { tty.as_raw_fd() };
+    poll_input_fd(fd, timeout)
+}
+
+fn poll_input_fd(fd: std::os::unix::io::RawFd, timeout: Duration) -> io::Result<Option<bool>> {
+    let mut pollfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
     let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
-    let result = unsafe { libc::poll(&mut fd, 1, millis) };
+    let result = unsafe { libc::poll(&mut pollfd, 1, millis) };
     if result < 0 {
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(error);
         }
     }
-    if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+    if pollfd.revents & libc::POLLNVAL != 0 {
+        // This descriptor can't be polled (macOS can't poll /dev/tty): let crossterm wait as before;
+        // the exit watchdog still covers a hang-up.
+        return event::poll(timeout).map(Some);
+    }
+    if pollfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
         return Ok(None);
     }
     // Always ask crossterm too: it may hold events from an earlier read even when the tty is idle.
@@ -1522,13 +1533,14 @@ mod tests {
     fn poll_input_reports_a_hung_up_terminal_instead_of_spinning() {
         let (mut master, mut slave) = (0, 0);
         let opened = unsafe {
-            libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null())
+            // null_mut: macOS declares termp/winp as *mut, Linux as *const (which *mut coerces to).
+            libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
         };
         assert_eq!(opened, 0);
-        let tty = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(slave) };
         unsafe { libc::close(master) };
         let started = Instant::now();
-        assert!(matches!(poll_input(&tty, Duration::from_millis(200)), Ok(None)));
+        assert!(matches!(poll_input_fd(slave, Duration::from_millis(200)), Ok(None)));
+        unsafe { libc::close(slave) };
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
