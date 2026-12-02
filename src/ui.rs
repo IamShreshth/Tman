@@ -4,7 +4,7 @@ use crate::fs::{display_path, shell_quote};
 use crate::key::{encode_key, encode_mouse, encode_paste, SessionMode, ToggleKey};
 use crate::shell::{ShellEvent, ShellPane};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+    self, MouseButton, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
     MouseEvent, MouseEventKind,
 };
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
@@ -30,6 +30,7 @@ struct TermGuard;
 impl Drop for TermGuard {
     fn drop(&mut self) {
         restore_terminal();
+        crate::shell::cleanup_integration();
     }
 }
 
@@ -71,6 +72,7 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
         let _ = signal_hook::flag::register(sig, Arc::clone(&stop));
     }
     install_panic_hook();
+    spawn_exit_watchdog(Arc::clone(&stop));
     enable_raw_mode()?;
     let _guard = TermGuard;
     // Bracketed paste: pasted text arrives as one Paste event instead of keystrokes, so it can't
@@ -98,6 +100,9 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
     };
     let mut active_tab = 0usize;
     let mut copy_mode = None;
+    let mut pending: Option<Pending> = None;
+    let mut last_click: Option<(Instant, usize)> = None;
+    let launch_cwd = app.cwd.clone();
     loop {
         let frame_started = Instant::now();
         if overlay_mode {
@@ -110,7 +115,11 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
             } else {
                 Duration::from_millis(250)
             };
-            if event::poll(wait)? {
+            let Some(ready) = poll_input(&tty, wait)? else {
+                stop.store(true, Ordering::Relaxed);
+                break;
+            };
+            if ready {
                 if let Event::Key(key) = event::read()? {
                     if key.kind == KeyEventKind::Press {
                         let action = app.on_key(key);
@@ -199,207 +208,278 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
         // held keys don't lag behind.
         let mut poll_timeout = Duration::from_millis(1);
         for _ in 0..256 {
-            if app.quit || shells.is_empty() || !event::poll(poll_timeout)? {
+            if app.quit || shells.is_empty() || stop.load(Ordering::Relaxed) {
                 break;
             }
-            poll_timeout = Duration::ZERO;
-            let shell = &mut shells[active_tab];
-                let input = event::read()?;
-                if matches!(&input, Event::Key(key) if key.kind == KeyEventKind::Press) {
-                    app.notice = None;
+            match poll_input(&tty, poll_timeout)? {
+                Some(true) => {}
+                Some(false) => break,
+                None => {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
                 }
-                match input {
-                    Event::Key(k) if k.kind == KeyEventKind::Press && toggle_key.matches(k) => {
-                        copy_mode = None;
-                        session_mode = match session_mode {
-                            SessionMode::Nav => SessionMode::Shell,
-                            SessionMode::Shell => {
-                                hud_visible = true;
-                                SessionMode::Nav
-                            }
-                        };
-                    }
+            }
+            poll_timeout = Duration::ZERO;
+            let input = event::read()?;
+            let is_press = matches!(&input, Event::Key(key) if key.kind == KeyEventKind::Press);
+            if is_press {
+                app.notice = None;
+            }
+            // A pending "really close/quit?" is confirmed only by the very next key press.
+            let confirming = if is_press { pending.take() } else { None };
+            let busy: Vec<bool> = shells.iter().map(|shell| !shell.is_exited() && !shell.prompt_ready()).collect();
+            let clicked_tab = match &input {
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left) => {
+                    tab_at(&shells, size.width, size.height, mouse.column, mouse.row)
+                }
+                _ => None,
+            };
+            let shell = &mut shells[active_tab];
+            match input {
+                Event::Key(k) if k.kind == KeyEventKind::Press && toggle_key.matches(k) => {
+                    copy_mode = None;
+                    session_mode = match session_mode {
+                        SessionMode::Nav => SessionMode::Shell,
+                        SessionMode::Shell => {
+                            hud_visible = true;
+                            SessionMode::Nav
+                        }
+                    };
+                }
 
-                    Event::Key(k) if copy_mode.is_some() && k.kind == KeyEventKind::Press => {
-                        let mut selection = copy_mode.unwrap();
-                        let rows = shell.with_screen(|screen| screen.size().0);
-                        match k.code {
-                            KeyCode::Up => selection.cursor = selection.cursor.saturating_sub(1),
-                            KeyCode::Down => {
-                                selection.cursor =
-                                    selection.cursor.saturating_add(1).min(rows.saturating_sub(1));
-                            }
-                            KeyCode::Home => selection.cursor = 0,
-                            KeyCode::End => selection.cursor = rows.saturating_sub(1),
-                            KeyCode::PageUp => shell.scrollback_by(rows as isize),
-                            KeyCode::PageDown => shell.scrollback_by(-(rows as isize)),
-                            KeyCode::Char('v') if k.modifiers == KeyModifiers::NONE => {
-                                selection.anchor = selection.cursor;
-                            }
-                            KeyCode::Char('y') if k.modifiers == KeyModifiers::NONE => {
-                                let text = shell.copy_lines(selection.anchor, selection.cursor);
-                                match copy_to_clipboard(&text) {
-                                    Ok(()) => {
-                                        app.notice = Some("Copied selection to clipboard.".into());
-                                        copy_mode = None;
-                                    }
-                                    Err(error) => {
-                                        app.notice = Some(format!("Clipboard copy failed: {error}"));
-                                    }
+                Event::Key(k) if copy_mode.is_some() && k.kind == KeyEventKind::Press => {
+                    let mut selection = copy_mode.unwrap();
+                    let rows = shell.with_screen(|screen| screen.size().0);
+                    match k.code {
+                        KeyCode::Up => selection.cursor = selection.cursor.saturating_sub(1),
+                        KeyCode::Down => {
+                            selection.cursor =
+                                selection.cursor.saturating_add(1).min(rows.saturating_sub(1));
+                        }
+                        KeyCode::Home => selection.cursor = 0,
+                        KeyCode::End => selection.cursor = rows.saturating_sub(1),
+                        KeyCode::PageUp => shell.scrollback_by(rows as isize),
+                        KeyCode::PageDown => shell.scrollback_by(-(rows as isize)),
+                        KeyCode::Char('v') if k.modifiers == KeyModifiers::NONE => {
+                            selection.anchor = selection.cursor;
+                        }
+                        KeyCode::Char('y') if k.modifiers == KeyModifiers::NONE => {
+                            let text = shell.copy_lines(selection.anchor, selection.cursor);
+                            match copy_to_clipboard(&text) {
+                                Ok(()) => {
+                                    app.notice = Some("Copied selection to clipboard.".into());
+                                    copy_mode = None;
+                                }
+                                Err(error) => {
+                                    app.notice = Some(format!("Clipboard copy failed: {error}"));
                                 }
                             }
-                            KeyCode::Esc | KeyCode::Char('q') => copy_mode = None,
-                            _ => {}
                         }
-                        if copy_mode.is_some() {
-                            copy_mode = Some(selection);
-                        }
+                        KeyCode::Esc | KeyCode::Char('q') => copy_mode = None,
+                        _ => {}
                     }
-                    Event::Key(k) if k.kind == KeyEventKind::Press
-                        && !k.modifiers.contains(KeyModifiers::CONTROL)
-                        && k.code == KeyCode::Char('h')
-                        && app.overlay.is_none()
-                        && session_mode == SessionMode::Nav
-                        && !app.searching =>
-                    {
-                        hud_visible = !hud_visible;
-                        session_mode = if hud_visible {
-                            SessionMode::Nav
-                        } else {
-                            SessionMode::Shell
-                        };
+                    if copy_mode.is_some() {
+                        copy_mode = Some(selection);
                     }
-                    Event::Key(k) if session_mode == SessionMode::Shell
-                        && k.kind == KeyEventKind::Press
-                        && k.modifiers == KeyModifiers::NONE
-                        && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown)
-                        && shell.prompt_ready()
-                        && !shell.with_screen(vt100::Screen::alternate_screen) =>
-                    {
-                        let rows = shell.with_screen(|screen| screen.size().0) as isize;
-                        shell.scrollback_by(if k.code == KeyCode::PageUp { rows } else { -rows });
-                    }
-                    Event::Key(k) if session_mode == SessionMode::Shell
-                        && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                    {
-                        if !toggle_key.matches(k) {
-                            let bytes = encode_key(k, shell.application_cursor());
-                            shell.write_input(&bytes)?;
-                        }
-                    }
-                    Event::Key(k) if session_mode == SessionMode::Nav
-                        && k.kind == KeyEventKind::Press
-                        && k.modifiers == KeyModifiers::CONTROL
-                        && matches!(k.code, KeyCode::Char('t' | 'T'))
-                        && !app.searching
-                        && app.overlay.is_none() =>
-                    {
-                        let (rows, cols) = shell_size(size.width, size.height, hud_visible);
-                        shells.push(ShellPane::new(&app.cwd, rows, cols)?);
-                        active_tab = shells.len() - 1;
-                        copy_mode = None;
-                        app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
-                    }
-                    Event::Key(k) if session_mode == SessionMode::Nav
-                        && k.kind == KeyEventKind::Press
-                        && k.modifiers == KeyModifiers::CONTROL
-                        && matches!(k.code, KeyCode::Char('w' | 'W'))
-                        && !app.searching
-                        && app.overlay.is_none() =>
-                    {
-                        shells.remove(active_tab);
-                        copy_mode = None;
-                        if shells.is_empty() {
-                            app.quit = true;
-                        } else {
-                            active_tab = active_tab.min(shells.len() - 1);
-                            app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
-                        }
-                    }
-                    Event::Key(k) if session_mode == SessionMode::Nav
-                        && k.kind == KeyEventKind::Press
-                        && k.modifiers == KeyModifiers::CONTROL
-                        && matches!(k.code, KeyCode::Left | KeyCode::Right)
-                        && !app.searching
-                        && app.overlay.is_none() =>
-                    {
-                        copy_mode = None;
-                        active_tab = if k.code == KeyCode::Left {
-                            (active_tab + shells.len() - 1) % shells.len()
-                        } else {
-                            (active_tab + 1) % shells.len()
-                        };
-                        app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
-                    }
-                    Event::Key(k) if session_mode == SessionMode::Nav
-                        && k.kind == KeyEventKind::Press
-                        && k.modifiers == KeyModifiers::NONE
-                        && k.code == KeyCode::Char('v')
-                        && !app.searching
-                        && app.overlay.is_none() =>
-                    {
-                        let row = shell.with_screen(|screen| screen.cursor_position().0);
-                        copy_mode = Some(CopyMode { anchor: row, cursor: row });
-                    }
-                    Event::Key(k) if session_mode == SessionMode::Nav
-                        && k.kind == KeyEventKind::Press
-                        && k.modifiers == KeyModifiers::NONE
-                        && k.code == KeyCode::Char('C')
-                        && app.overlay.is_none()
-                        && !app.searching =>
-                    {
-                        let command = format!("cd -- {}", shell_quote(&app.cwd.to_string_lossy()));
-                        send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, true)?;
-                    }
-                    Event::Key(k) if session_mode == SessionMode::Nav && k.kind == KeyEventKind::Press => {
-                        let action = app.on_key(k);
-                        match action {
-                            Action::Quit if is_focus_shell_key(k) => {
-                                session_mode = SessionMode::Shell;
-                            }
-                            Action::Run(command) => {
-                                send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, true)?;
-                            }
-                            Action::Insert(command) => {
-                                send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, false)?;
-                            }
-                            action => dispatch_action(&mut app, action, |cwd, command| {
-                                suspend_run(cwd, command, &mut term, &mut tty)
-                            })?,
-                        }
-                    }
-                    Event::Paste(text) if session_mode == SessionMode::Shell => {
-                        let bytes = encode_paste(&text, shell.bracketed_paste());
-                        shell.write_input(&bytes)?;
-                    }
-                    Event::Paste(text) if session_mode == SessionMode::Nav => app.paste(&text),
-                    Event::Mouse(mouse) if copy_mode.is_some()
-                        && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
-                    {
-                        shell.scrollback_by(if mouse.kind == MouseEventKind::ScrollUp { 5 } else { -5 });
-                    }
-                    Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible))
-                        && session_mode == SessionMode::Shell
-                        && shell.mouse_protocol_mode() != vt100::MouseProtocolMode::None =>
-                    {
-                        let area = shell_pane_area(size.width, size.height, hud_visible);
-                        let mouse = localize_mouse(mouse, area);
-                        let bytes = encode_mouse(mouse, shell.mouse_protocol_encoding());
-                        shell.write_input(&bytes)?;
-                    }
-                    Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible))
-                        && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
-                    {
-                        shell.scrollback_by(if mouse.kind == MouseEventKind::ScrollUp { 5 } else { -5 });
-                    }
-                    Event::Resize(width, height) => {
-                        let (rows, cols) = shell_size(width, height, hud_visible);
-                        for shell in &mut shells {
-                            shell.resize(rows, cols)?;
-                        }
-                    }
-                    _ => {}
                 }
+                Event::Key(k) if k.kind == KeyEventKind::Press
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && k.code == KeyCode::Char('h')
+                    && app.overlay.is_none()
+                    && session_mode == SessionMode::Nav
+                    && !app.searching =>
+                {
+                    hud_visible = !hud_visible;
+                    session_mode = if hud_visible {
+                        SessionMode::Nav
+                    } else {
+                        SessionMode::Shell
+                    };
+                }
+                Event::Key(k) if session_mode == SessionMode::Shell
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::NONE
+                    && matches!(k.code, KeyCode::PageUp | KeyCode::PageDown)
+                    && shell.prompt_ready()
+                    && !shell.with_screen(vt100::Screen::alternate_screen) =>
+                {
+                    let rows = shell.with_screen(|screen| screen.size().0) as isize;
+                    shell.scrollback_by(if k.code == KeyCode::PageUp { rows } else { -rows });
+                }
+                Event::Key(k) if session_mode == SessionMode::Shell
+                    && matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    if !toggle_key.matches(k) {
+                        let bytes = encode_key(k, shell.application_cursor());
+                        shell.write_input(&bytes)?;
+                    }
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Char('t' | 'T'))
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    let (rows, cols) = shell_size(size.width, size.height, hud_visible);
+                    shells.push(ShellPane::new(&app.cwd, rows, cols)?);
+                    active_tab = shells.len() - 1;
+                    copy_mode = None;
+                    app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Char('w' | 'W'))
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    if busy[active_tab] && confirming != Some(Pending::CloseTab) {
+                        pending = Some(Pending::CloseTab);
+                        app.notice = Some(format!(
+                            "Tab {} is still running something. Ctrl+W again closes it and stops that program; any other key keeps it.",
+                            active_tab + 1
+                        ));
+                        continue;
+                    }
+                    shells.remove(active_tab);
+                    copy_mode = None;
+                    if shells.is_empty() {
+                        app.quit = true;
+                    } else {
+                        active_tab = active_tab.min(shells.len() - 1);
+                        app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+                    }
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::CONTROL
+                    && matches!(k.code, KeyCode::Left | KeyCode::Right)
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    copy_mode = None;
+                    active_tab = if k.code == KeyCode::Left {
+                        (active_tab + shells.len() - 1) % shells.len()
+                    } else {
+                        (active_tab + 1) % shells.len()
+                    };
+                    app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::NONE
+                    && k.code == KeyCode::Char('v')
+                    && !app.searching
+                    && app.overlay.is_none() =>
+                {
+                    let row = shell.with_screen(|screen| screen.cursor_position().0);
+                    copy_mode = Some(CopyMode { anchor: row, cursor: row });
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav
+                    && k.kind == KeyEventKind::Press
+                    && k.modifiers == KeyModifiers::NONE
+                    && k.code == KeyCode::Char('C')
+                    && app.overlay.is_none()
+                    && !app.searching =>
+                {
+                    let command = format!("cd -- {}", shell_quote(&app.cwd.to_string_lossy()));
+                    send_to_shell(&mut app, &mut *shell, &mut session_mode, &command, true)?;
+                }
+                Event::Key(k) if session_mode == SessionMode::Nav && k.kind == KeyEventKind::Press => {
+                    let action = app.on_key(k);
+                    let running = busy.iter().filter(|&&busy| busy).count();
+                    match action {
+                        Action::Quit if is_focus_shell_key(k) => {
+                            session_mode = SessionMode::Shell;
+                        }
+                        Action::Quit | Action::Cd(_)
+                            if running > 0 && confirming != Some(Pending::Quit(k.code)) =>
+                        {
+                            pending = Some(Pending::Quit(k.code));
+                            app.notice = Some(format!(
+                                "{running} tab{} still running something. Press {} again to quit and stop {}; any other key cancels.",
+                                if running == 1 { " is" } else { "s are" },
+                                key_label(k.code),
+                                if running == 1 { "it" } else { "them" },
+                            ));
+                        }
+                        action => apply_action(&mut app, shell, &mut session_mode, action, &mut term, &mut tty)?,
+                    }
+                }
+                Event::Paste(text) if session_mode == SessionMode::Shell => {
+                    let bytes = encode_paste(&text, shell.bracketed_paste());
+                    shell.write_input(&bytes)?;
+                }
+                Event::Paste(text) if session_mode == SessionMode::Nav => app.paste(&text),
+                Event::Mouse(_) if clicked_tab.is_some() && app.overlay.is_none() => {
+                    if let Some(index) = clicked_tab {
+                        copy_mode = None;
+                        active_tab = index;
+                        app.follow_shell_cwd(shells[active_tab].cwd().to_path_buf());
+                    }
+                }
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && hud_visible
+                    && app.overlay.is_none()
+                    && copy_mode.is_none()
+                    && list_row(&app, mouse).is_some() =>
+                {
+                    // Click selects a HUD row (and focuses the HUD); a second click on it opens it.
+                    session_mode = SessionMode::Nav;
+                    let index = app.state.offset() + list_row(&app, mouse).unwrap_or(0);
+                    if app.select_row(index) {
+                        let double = last_click
+                            .is_some_and(|(at, row)| row == index && at.elapsed() < Duration::from_millis(400));
+                        last_click = if double { None } else { Some((Instant::now(), index)) };
+                        if double {
+                            let action = app.on_key(event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                            apply_action(&mut app, shell, &mut session_mode, action, &mut term, &mut tty)?;
+                        }
+                    }
+                }
+                Event::Mouse(mouse) if hud_visible
+                    && app.overlay.is_none()
+                    && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+                    && list_row(&app, mouse).is_some() =>
+                {
+                    app.scroll_selection(if mouse.kind == MouseEventKind::ScrollUp { -3 } else { 3 });
+                }
+                Event::Mouse(mouse) if copy_mode.is_some()
+                    && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
+                {
+                    shell.scrollback_by(if mouse.kind == MouseEventKind::ScrollUp { 5 } else { -5 });
+                }
+                Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible))
+                    && session_mode == SessionMode::Shell
+                    && shell.mouse_protocol_mode() != vt100::MouseProtocolMode::None =>
+                {
+                    let area = shell_pane_area(size.width, size.height, hud_visible);
+                    let mouse = localize_mouse(mouse, area);
+                    let bytes = encode_mouse(mouse, shell.mouse_protocol_encoding());
+                    shell.write_input(&bytes)?;
+                }
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && session_mode == SessionMode::Nav
+                    && copy_mode.is_none()
+                    && app.overlay.is_none()
+                    && is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible)) =>
+                {
+                    session_mode = SessionMode::Shell;
+                }
+                Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible))
+                    && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
+                {
+                    shell.scrollback_by(if mouse.kind == MouseEventKind::ScrollUp { 5 } else { -5 });
+                }
+                Event::Resize(width, height) => {
+                    let (rows, cols) = shell_size(width, height, hud_visible);
+                    for shell in &mut shells {
+                        shell.resize(rows, cols)?;
+                    }
+                }
+                _ => {}
+            }
         }
 
         if app.quit {
@@ -410,7 +490,112 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
             std::thread::sleep(remaining);
         }
     }
+    if !overlay_mode && app.result.is_none() && !stop.load(Ordering::Relaxed) {
+        app.result = cd_on_quit(app.cfg.shell.cd_on_quit, &launch_cwd, shells.get(active_tab).map(ShellPane::cwd));
+    }
     Ok(app.result.take())
+}
+
+/// Waits up to `timeout` for terminal input. `None` means the terminal is gone (window closed).
+///
+/// crossterm 0.27 spins forever inside `event::poll` once the tty is hung up (its read loop never
+/// breaks on EOF/EIO), so check the tty ourselves first and only hand crossterm a zero timeout.
+fn poll_input(tty: &File, timeout: Duration) -> io::Result<Option<bool>> {
+    use std::os::unix::io::AsRawFd;
+    let mut fd = libc::pollfd { fd: tty.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+    let result = unsafe { libc::poll(&mut fd, 1, millis) };
+    if result < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    if fd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Ok(None);
+    }
+    // Always ask crossterm too: it may hold events from an earlier read even when the tty is idle.
+    event::poll(Duration::ZERO).map(Some)
+}
+
+/// Safety net: once SIGHUP/SIGTERM/SIGINT arrives, tman must be gone within a few seconds even if
+/// something (a stuck library call, a child that won't die) blocks the normal shutdown.
+fn spawn_exit_watchdog(stop: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new().name("tman-exit-watchdog".into()).spawn(move || {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        restore_terminal();
+        crate::shell::cleanup_integration();
+        std::process::exit(129);
+    });
+}
+
+/// When tman quits, leave the user's terminal in the folder the embedded shell was in.
+fn cd_on_quit(enabled: bool, launch_cwd: &Path, shell_cwd: Option<&Path>) -> Option<String> {
+    let cwd = shell_cwd.filter(|cwd| enabled && *cwd != launch_cwd && cwd.is_dir())?;
+    Some(format!("x:cd -- {}", shell_quote(&cwd.to_string_lossy())))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Pending {
+    CloseTab,
+    Quit(KeyCode),
+}
+
+fn key_label(code: KeyCode) -> String {
+    match code {
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Esc => "Esc".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+/// Runs what the HUD asked for: commands go into the embedded shell, the rest is handled in place.
+fn apply_action(
+    app: &mut App,
+    shell: &mut ShellPane,
+    session_mode: &mut SessionMode,
+    action: Action,
+    term: &mut Terminal<CrosstermBackend<File>>,
+    tty: &mut File,
+) -> io::Result<()> {
+    match action {
+        Action::Run(command) => send_to_shell(app, shell, session_mode, &command, true),
+        Action::Insert(command) => send_to_shell(app, shell, session_mode, &command, false),
+        action => dispatch_action(app, action, |cwd, command| suspend_run(cwd, command, term, tty)),
+    }
+}
+
+/// Which tab label (if any) is under the mouse. Mirrors the layout in `draw` / `draw_tab_bar`.
+fn tab_at(shells: &[ShellPane], width: u16, height: u16, column: u16, row: u16) -> Option<usize> {
+    if width < 40 || height < 10 || row != 3 {
+        return None;
+    }
+    let mut x = 0u16;
+    for (index, shell) in shells.iter().enumerate() {
+        let w = UnicodeWidthStr::width(tab_label(index, shell.name()).as_str()) as u16;
+        if column >= x && column < x + w {
+            return Some(index);
+        }
+        x += w;
+    }
+    None
+}
+
+fn tab_label(index: usize, name: &str) -> String {
+    format!(" {} {} ", index + 1, name)
+}
+
+/// Row (relative to the first visible item) of the HUD list under the mouse.
+fn list_row(app: &App, mouse: MouseEvent) -> Option<usize> {
+    let area = app.list_area?;
+    let inside = mouse.column >= area.x
+        && mouse.column < area.x + area.width
+        && mouse.row >= area.y
+        && mouse.row < area.y + area.height;
+    inside.then(|| usize::from(mouse.row - area.y))
 }
 
 fn validate_persistent_environment() -> io::Result<()> {
@@ -729,7 +914,7 @@ struct CopyMode {
 
 fn draw_tab_bar(f: &mut Frame, shells: &[ShellPane], active_tab: usize, area: Rect, accent: Color) {
     let tabs = shells.iter().enumerate().map(|(index, shell)| {
-        let label = format!(" {} {} ", index + 1, shell.name());
+        let label = tab_label(index, shell.name());
         let style = if index == active_tab {
             Style::default().fg(Color::Black).bg(accent).add_modifier(Modifier::BOLD)
         } else {
@@ -1021,6 +1206,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color, focused: bool
         let s = Layout::default().direction(Direction::Vertical).constraints([Constraint::Min(1), Constraint::Length(1)]).split(inner);
         (s[0], Some(s[1]))
     } else { (inner, None) };
+    app.list_area = Some(list_area);
 
     let wide = list_area.width > 50;
     let pad = if wide { app.filtered.iter().filter(|&&i| !app.items[i].desc.is_empty()).map(|&i| UnicodeWidthStr::width(app.items[i].name.as_str())).max().unwrap_or(0).min(28) } else { 0 };
@@ -1154,6 +1340,13 @@ fn footer_keys(mode: &Mode, searching: bool, overlay: bool) -> Vec<(&'static str
         Mode::ExplainCmd(_) => &[("↑↓", "Move"), ("Enter", "Put in shell"), ("←", "Back"), ("Esc", "Close")][..],
         _ => &[("↑↓", "Move"), ("Enter", "Select"), ("Tab", "Edit first"), ("←", "Back"), ("/", "Search"), ("Esc", "Close")][..],
     }.to_vec();
+    if !matches!(mode, Mode::Menu) {
+        for key in &mut keys {
+            if *key == ("Esc", "Close") {
+                *key = ("Esc", "Back");
+            }
+        }
+    }
     if !searching && !matches!(mode, Mode::Menu) {
         keys.insert(0, ("m", "Menu"));
     }
@@ -1163,7 +1356,7 @@ fn footer_keys(mode: &Mode, searching: bool, overlay: bool) -> Vec<(&'static str
 fn file_footer(keys: &[(&str, &str)], acc: Color, width: usize) -> Line<'static> {
     if footer_line(keys, acc, 3).width() > width {
         fit_footer(
-            &[("m", "Menu"), ("b", "Bookmark"), (".", "Hidden"), ("Enter", "Open"), ("↑↓", "Move"), ("Esc", "Close")],
+            &[("m", "Menu"), ("b", "Bookmark"), (".", "Hidden"), ("Enter", "Open"), ("↑↓", "Move"), ("Esc", "Back")],
             acc,
             width,
         )
@@ -1204,7 +1397,7 @@ fn fit_footer(keys: &[(&str, &str)], acc: Color, width: usize) -> Line<'static> 
         }
     }
     let key_only: Vec<(&str, &str)> = keys.iter().enumerate().map(|(i, (key, _))| {
-        (*key, if i == keys.len() - 1 && *key == "Esc" { "Close" } else { "" })
+        (*key, if i == keys.len() - 1 && *key == "Esc" { keys[i].1 } else { "" })
     }).collect();
     for gap in (0..=1).rev() {
         let line = footer_line(&key_only, acc, gap);
@@ -1282,6 +1475,67 @@ mod tests {
         assert!(footer(&app, Color::White, 100, SessionMode::Shell, false)
             .to_string()
             .contains("Hide/show the HUD panel"));
+    }
+
+    #[test]
+    fn quitting_leaves_the_terminal_in_the_embedded_shells_folder() {
+        let launch = std::env::current_dir().unwrap();
+        let tmp = std::env::temp_dir();
+        let expected = format!("x:cd -- {}", shell_quote(&tmp.to_string_lossy()));
+        assert_eq!(cd_on_quit(true, &launch, Some(&tmp)), Some(expected));
+        assert_eq!(cd_on_quit(false, &launch, Some(&tmp)), None, "respects cd_on_quit = false");
+        assert_eq!(cd_on_quit(true, &launch, Some(&launch)), None, "no-op when nothing moved");
+        assert_eq!(cd_on_quit(true, &launch, None), None, "no shell left (it exited)");
+        assert_eq!(cd_on_quit(true, &launch, Some(Path::new("/definitely/missing"))), None);
+    }
+
+    #[test]
+    fn mouse_hits_map_to_tabs_and_list_rows() {
+        let shells = vec![
+            ShellPane::with_shell_for_test(),
+            ShellPane::with_shell_for_test(),
+        ];
+        // " 1 sh " is 6 columns wide, then " 2 sh ".
+        assert_eq!(tab_at(&shells, 120, 40, 0, 3), Some(0));
+        assert_eq!(tab_at(&shells, 120, 40, 5, 3), Some(0));
+        assert_eq!(tab_at(&shells, 120, 40, 6, 3), Some(1));
+        assert_eq!(tab_at(&shells, 120, 40, 12, 3), None);
+        assert_eq!(tab_at(&shells, 120, 40, 0, 4), None, "only the tab bar row");
+        assert_eq!(tab_at(&shells, 30, 40, 0, 3), None, "too small to draw tabs");
+
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        let click = |column, row| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert_eq!(list_row(&app, click(10, 10)), None, "nothing drawn yet");
+        app.list_area = Some(Rect::new(80, 6, 30, 10));
+        assert_eq!(list_row(&app, click(85, 6)), Some(0));
+        assert_eq!(list_row(&app, click(85, 9)), Some(3));
+        assert_eq!(list_row(&app, click(79, 9)), None);
+        assert_eq!(list_row(&app, click(85, 16)), None);
+    }
+
+    #[test]
+    fn poll_input_reports_a_hung_up_terminal_instead_of_spinning() {
+        let (mut master, mut slave) = (0, 0);
+        let opened = unsafe {
+            libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null(), std::ptr::null())
+        };
+        assert_eq!(opened, 0);
+        let tty = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(slave) };
+        unsafe { libc::close(master) };
+        let started = Instant::now();
+        assert!(matches!(poll_input(&tty, Duration::from_millis(200)), Ok(None)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn quit_confirmation_names_the_key_to_press_again() {
+        assert_eq!(key_label(KeyCode::Char('q')), "q");
+        assert_eq!(key_label(KeyCode::Esc), "Esc");
     }
 
     #[test]
@@ -1385,7 +1639,7 @@ mod tests {
         assert!(footer.contains("Menu"));
         assert!(footer.contains("Bookmark") || footer.contains("Pin"));
         assert!(footer.contains("Hidden") || footer.contains("Dot"));
-        assert!(footer.contains("Close"));
+        assert!(footer.contains("Back"), "Esc goes back from submenus");
     }
 
     #[test]

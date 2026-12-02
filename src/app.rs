@@ -82,6 +82,8 @@ pub struct App {
     pub notice: Option<String>,
     requested_action: Option<Action>,
     pub state: ListState,
+    /// Where the item list was last drawn, for mouse clicks.
+    pub list_area: Option<ratatui::layout::Rect>,
     pub show_hidden: bool,
     hist: Option<Vec<String>>,
     /// Commands run in the embedded shells this session, oldest first. The shell only writes its
@@ -98,7 +100,7 @@ impl App {
             mode: Mode::Menu, stack: vec![], items: vec![], filtered: vec![], sel: 0, query: String::new(),
             searching: false, overlay: None, preview: Preview::default(), ctx_cache: None, entered: Instant::now(),
             quit: false, result: None, notice: None, requested_action: None, state: ListState::default(), hist: None,
-            explain_cache: HashMap::new(), session_hist: vec![],
+            explain_cache: HashMap::new(), session_hist: vec![], list_area: None,
         };
         a.rebuild();
         a
@@ -372,6 +374,17 @@ impl App {
         self.ctx_cache = None;
         self.rebuild();
     }
+    /// Selects the `row`-th visible item (mouse click). Returns false if there is no such row.
+    pub fn select_row(&mut self, row: usize) -> bool {
+        if row >= self.filtered.len() { return false; }
+        self.sel = row;
+        self.update_preview();
+        true
+    }
+    /// Mouse wheel over the list.
+    pub fn scroll_selection(&mut self, rows: isize) {
+        self.move_sel(rows);
+    }
     fn move_sel(&mut self, d: isize) {
         if self.filtered.is_empty() { return; }
         self.sel = (self.sel as isize + d).clamp(0, self.filtered.len() as isize - 1) as usize;
@@ -626,6 +639,8 @@ impl App {
             KeyCode::Esc => {
                 if !self.query.is_empty() { self.query.clear(); self.refilter(); }
                 else if self.searching && !self.mode.auto_search() { self.searching = false; }
+                // Esc steps back one level (Git → Branches → Esc → Git); only the main menu closes.
+                else if self.mode != Mode::Menu { self.back(); }
                 else { self.request_action(Action::Quit); }
             }
             KeyCode::Up => self.move_sel(-1),
@@ -851,6 +866,41 @@ mod tests {
         app.goto(Mode::Explain);
         app.paste("tar\n");
         assert_eq!(app.query, "tar");
+    }
+
+    #[test]
+    fn esc_goes_back_one_level_and_only_closes_from_the_main_menu() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.goto(Mode::Theme);
+        app.goto(Mode::Bookmarks);
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        assert_eq!(app.mode, Mode::Theme);
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        assert_eq!(app.mode, Mode::Menu);
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::Quit);
+    }
+
+    #[test]
+    fn auto_search_modes_clear_the_query_before_going_back() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.goto(Mode::Explain);
+        press(&mut app, KeyCode::Char('t'));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Explain);
+        assert!(app.query.is_empty());
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Menu);
+    }
+
+    #[test]
+    fn mouse_selection_helpers_stay_in_bounds() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        assert!(app.select_row(2));
+        assert_eq!(app.sel, 2);
+        assert!(!app.select_row(10_000));
+        assert_eq!(app.sel, 2);
+        app.scroll_selection(-100);
+        assert_eq!(app.sel, 0);
     }
 
     #[test]

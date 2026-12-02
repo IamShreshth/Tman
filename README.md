@@ -127,8 +127,9 @@ See [docs/linux.md](docs/linux.md) for clipboard and distro notes.
 | `Ctrl+Space` (Linux) / `Shift+S` (macOS) *(default toggle key)* | Switch keyboard focus between Shell and HUD |
 | `h` *(HUD focus)* | Hide / show the HUD panel |
 | `Ctrl+T` | Open a new shell tab |
-| `Ctrl+W` | Close the current shell tab |
+| `Ctrl+W` | Close the current shell tab (asks first if a program is still running in it) |
 | `Ctrl+←` / `Ctrl+→` | Switch between shell tabs (NAV focus only) |
+| Mouse | Click a tab to switch to it · click a HUD item to select it, click again to open it · scroll the HUD list · click the shell to focus it |
 
 ### Shell focus (`SHELL` mode)
 
@@ -155,9 +156,9 @@ See [docs/linux.md](docs/linux.md) for clipboard and distro notes.
 | `m` | Submenus | Return to main menu |
 | `C` | Any (NAV) | `cd` shell to the HUD's current directory |
 | `v` | Any (NAV) | Enter copy mode (select & yank lines from shell) |
-| `Esc` | Any view | Clear search / close modal; at the top level, focus the shell (never quits the session) |
+| `Esc` | Any view | Clear search / close modal / go back one level; at the main menu, focus the shell (never quits the session) |
 | `Ctrl+C` | Any view | Focus the shell (does not quit, so running programs survive) |
-| `q` / `Ctrl+D` | Any view | Quit tman |
+| `q` / `Ctrl+D` | Any view | Quit tman (asks first if a tab is still running something). Your terminal ends up in the embedded shell's folder |
 
 ### Explain (plain-English command help)
 
@@ -218,6 +219,7 @@ editor = ""             # empty = $VISUAL / $EDITOR / vi
 # toggle_key = "ctrl+space"  # switch between shell and HUD focus
                              # default: "ctrl+space" (Linux), "shift+s" (macOS)
                              # examples: "alt+space" | "ctrl+backslash" | "f12"
+cd_on_quit = true       # quitting tman leaves your terminal in the embedded shell's folder
 
 [safety]
 confirm_destructive = true
@@ -255,6 +257,9 @@ The shell hook wires up:
 - Automatic CWD tracking (HUD follows `cd` commands instantly)
 - Prompt-ready detection (so command dispatch waits for the shell)
 - Command-finished notification (HUD refreshes git/file state after each command)
+- Command-line reporting (commands you run in tman's shell show up in History right away)
+
+For **bash** and **fish**, tman loads these hooks into its own shells automatically (after your normal startup files), so they work even without the line below. The line is still what makes the `tman` command itself `cd` your terminal when you quit. For **zsh**, add the line to get the hooks.
 
 ```bash
 eval "$(tman init zsh)"     # ~/.zshrc
