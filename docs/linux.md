@@ -37,7 +37,20 @@ Then append the shell hook:
 
 ## 2. Launching tman
 
-After installation, just type `tman` in your terminal to start the HUD.
+After installation, open a new terminal (or `source ~/.bashrc`) and type `tman`.
+
+You get a **persistent session**: your real shell (bash, zsh or fish) on the left and the HUD on the right. Commands you pick in the HUD run inside that shell — tman never closes.
+
+| Key | What it does |
+| :--- | :--- |
+| `Ctrl+Space` | Switch keyboard focus between the shell and the HUD |
+| `h` (HUD focused) | Hide the HUD and give the shell the full width |
+| `Esc` / `Ctrl+C` (HUD focused) | Go back to the shell (they do not quit) |
+| `q` | Quit tman |
+
+Prefer the old "pick an action, exit, run it" behaviour? Use `tman --overlay`.
+
+> If `tman` says *persistent sessions currently require macOS and zsh*, you are running an older binary. Update it (re-run the installer or `cargo install --git … --force`) and `source ~/.bashrc` again.
 
 ---
 
@@ -55,8 +68,8 @@ On Linux, `tman` queries the Linux kernel and virtual filesystems directly:
 
 ## 4. Clipboard & Desktop Integration
 
-* **Clipboard**:
-  * **Wayland**: Install `wl-clipboard` (`sudo apt install wl-clipboard` / `sudo pacman -S wl-clipboard`).
+* **Clipboard** (copy mode `y`, "Copy path"):
+  * **Wayland**: Install `wl-clipboard` (`sudo apt install wl-clipboard` / `sudo dnf install wl-clipboard` / `sudo pacman -S wl-clipboard`).
   * **X11**: Install `xclip` (`sudo apt install xclip`) or `xsel`.
 * **System Opener**:
   * Pressing `Tab` on a file provides an **"Open with app"** action (`xdg-open`).

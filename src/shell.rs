@@ -2,7 +2,7 @@ use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -14,12 +14,15 @@ enum ReaderEvent {
     PromptReady,
     CommandStarted,
     CommandFinished(i32),
+    CommandLine(String),
 }
 
 #[derive(Debug)]
 pub enum ShellEvent {
     Cwd(PathBuf),
     CommandFinished(i32),
+    /// The command line the user is about to run (reported by tman's shell hooks).
+    CommandLine(String),
 }
 
 pub struct ShellPane {
@@ -30,11 +33,14 @@ pub struct ShellPane {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     _reader_thread: JoinHandle<()>,
     size: PtySize,
+    name: String,
     cwd: PathBuf,
     exited: Option<u32>,
     reader_closed: bool,
     reader_closed_at: Option<Instant>,
     prompt_ready: bool,
+    /// True once the shell has emitted any OSC 133 marker, i.e. tman's prompt hooks are loaded.
+    hooks_seen: bool,
 }
 
 impl ShellPane {
@@ -54,13 +60,36 @@ impl ShellPane {
         };
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(size).map_err(other_error)?;
+        let name = Path::new(&shell)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "shell".into());
         let mut command = CommandBuilder::new(shell);
-        command.arg("-i");
+        // Load tman's prompt hooks ourselves (after the user's own startup files), so cwd tracking,
+        // prompt detection and History work even without `tman init` in the rc file, and always
+        // match this binary's version.
+        match (name.as_str(), integration_file(&name)) {
+            ("bash", Some(rcfile)) => {
+                command.arg("--rcfile");
+                command.arg(rcfile);
+                command.arg("-i");
+            }
+            ("fish", Some(init)) => {
+                command.arg("-i");
+                command.arg("-C");
+                command.arg(format!("source {}", fish_quote(&init.to_string_lossy())));
+            }
+            _ => {
+                command.arg("-i");
+            }
+        }
         command.cwd(cwd);
         command.env("TERM", "xterm-256color");
         command.env("TERM_PROGRAM", "tman");
         command.env("TMAN_SESSION", "1");
         command.env_remove("TERM_SESSION_ID");
+        // A snapshot of the *outer* shell's history; the wrapper deletes it when tman exits.
+        command.env_remove("TMAN_HISTORY_FILE");
         if supports_truecolor() {
             command.env("COLORTERM", "truecolor");
         } else {
@@ -93,12 +122,19 @@ impl ShellPane {
             child,
             _reader_thread: reader_thread,
             size,
+            name,
             cwd: cwd.to_path_buf(),
             exited: None,
             reader_closed: false,
             reader_closed_at: None,
             prompt_ready: false,
+            hooks_seen: false,
         })
+    }
+
+    #[cfg(test)]
+    pub fn with_shell_for_test() -> Self {
+        Self::with_shell(Path::new("/"), 24, 80, "/bin/sh".into()).unwrap()
     }
 
     pub fn with_screen<T>(&self, render: impl FnOnce(&vt100::Screen) -> T) -> T {
@@ -174,11 +210,19 @@ impl ShellPane {
                 events.push(ShellEvent::Cwd(path));
             }
             ReaderEvent::Cwd(_) => {}
-            ReaderEvent::PromptReady => self.prompt_ready = true,
-            ReaderEvent::CommandStarted => self.prompt_ready = false,
+            ReaderEvent::PromptReady => {
+                self.hooks_seen = true;
+                self.prompt_ready = true;
+            }
+            ReaderEvent::CommandStarted => {
+                self.hooks_seen = true;
+                self.prompt_ready = false;
+            }
             ReaderEvent::CommandFinished(status) => {
+                self.hooks_seen = true;
                 events.push(ShellEvent::CommandFinished(status));
             }
+            ReaderEvent::CommandLine(line) => events.push(ShellEvent::CommandLine(line)),
         }
         None
     }
@@ -225,6 +269,11 @@ impl ShellPane {
         &self.cwd
     }
 
+    /// The shell program's name (e.g. "bash"), for the tab bar.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn scrollback_by(&mut self, rows: isize) {
         let mut parser = self.parser.lock().expect("PTY parser mutex poisoned");
         let screen = parser.screen_mut();
@@ -263,8 +312,15 @@ impl ShellPane {
         self.exited.is_some()
     }
 
+    /// Whether the shell is sitting at its prompt. Without tman's prompt hooks (e.g. the user's rc
+    /// file does not eval `tman init`), there are no markers to go by, so fall back to "not running a
+    /// full-screen program" instead of refusing input forever.
     pub fn prompt_ready(&self) -> bool {
-        self.prompt_ready
+        if self.hooks_seen {
+            self.prompt_ready
+        } else {
+            !self.is_exited() && !self.with_screen(vt100::Screen::alternate_screen)
+        }
     }
 
     pub fn exit_code(&self) -> Option<u32> {
@@ -275,7 +331,21 @@ impl ShellPane {
 impl Drop for ShellPane {
     fn drop(&mut self) {
         if self.exited.is_none() {
+            // SIGHUP lets the shell save its history and stop its jobs. A shell that ignores it
+            // (e.g. `trap '' HUP`) must not hang tman on quit, so force-kill after a short grace period.
             let _ = self.child.kill();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            if let Some(pid) = self.child.process_id() {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
             let _ = self.child.wait();
         }
     }
@@ -322,6 +392,61 @@ fn read_pty(
             }
         }
     }
+}
+
+static INTEGRATION_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// A private (0700) directory holding the generated startup files for this tman process.
+fn integration_dir() -> Option<&'static PathBuf> {
+    INTEGRATION_DIR
+        .get_or_init(|| {
+            use std::os::unix::fs::DirBuilderExt;
+            let base = std::env::temp_dir();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let dir = (0..8).find_map(|attempt| {
+                let dir = base.join(format!("tman-{}-{nanos}-{attempt}", std::process::id()));
+                std::fs::DirBuilder::new().mode(0o700).create(&dir).ok().map(|()| dir)
+            })?;
+            // Also clean up on any normal process exit (e.g. the test runner), not only via TermGuard.
+            extern "C" fn cleanup_at_exit() {
+                cleanup_integration();
+            }
+            unsafe {
+                libc::atexit(cleanup_at_exit);
+            }
+            Some(dir)
+        })
+        .as_ref()
+}
+
+fn integration_file(shell: &str) -> Option<PathBuf> {
+    let hooks = crate::init::session_hooks(shell)?;
+    let (file, contents) = match shell {
+        "bash" => (
+            "bashrc",
+            format!("# Generated by tman: your normal bash startup, then tman's session hooks.\nif [ -f ~/.bashrc ]; then . ~/.bashrc; fi\n{hooks}"),
+        ),
+        _ => ("init.fish", format!("# Generated by tman: session hooks.\n{hooks}")),
+    };
+    let path = integration_dir()?.join(file);
+    if !path.exists() {
+        std::fs::write(&path, contents).ok()?;
+    }
+    Some(path)
+}
+
+/// Removes the generated startup files; called when tman exits.
+pub fn cleanup_integration() {
+    if let Some(Some(dir)) = INTEGRATION_DIR.get() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn fish_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
 pub fn supports_truecolor() -> bool {
@@ -424,6 +549,10 @@ fn parse_osc(payload: &[u8]) -> Option<ReaderEvent> {
     if let Some(uri) = payload.strip_prefix("7;") {
         return file_uri_path(uri).map(ReaderEvent::Cwd);
     }
+    if let Some(line) = payload.strip_prefix("633;E;") {
+        let line = line.trim();
+        return (!line.is_empty()).then(|| ReaderEvent::CommandLine(line.to_string()));
+    }
     let marker = payload.strip_prefix("133;")?;
     match marker {
         "A" => Some(ReaderEvent::PromptReady),
@@ -495,6 +624,19 @@ mod tests {
     fn dropping_active_shell_reaps_child_without_waiting_on_the_reader() {
         let started = Instant::now();
         let shell = ShellPane::with_shell(Path::new("/"), 24, 80, "/bin/sh".into()).unwrap();
+        drop(shell);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dropping_a_shell_that_ignores_sighup_does_not_hang() {
+        let mut shell = ShellPane::with_shell(Path::new("/"), 24, 80, "/bin/sh".into()).unwrap();
+        shell.write_input(b"trap '' HUP; echo TRAPPED\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !shell.with_screen(|s| s.contents().contains("TRAPPED\n")) {
+            shell.wait_for_output(Duration::from_millis(25)).unwrap();
+        }
+        let started = Instant::now();
         drop(shell);
         assert!(started.elapsed() < Duration::from_secs(2));
     }
@@ -572,20 +714,85 @@ mod tests {
     }
 
     #[test]
+    fn prompt_ready_falls_back_to_true_when_shell_hooks_are_missing() {
+        let mut shell = ShellPane::with_shell(Path::new("/"), 24, 80, "/bin/sh".into()).unwrap();
+        // Plain sh never prints OSC 133 markers; tman must still be able to send commands to it.
+        shell.wait_for_output(Duration::from_millis(50)).unwrap();
+        assert!(shell.prompt_ready());
+        shell.write_input(b"printf '\\033[?1049h'\r").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && shell.prompt_ready() {
+            shell.wait_for_output(Duration::from_millis(25)).unwrap();
+        }
+        assert!(!shell.prompt_ready(), "a full-screen program must not count as an idle prompt");
+    }
+
+    #[test]
+    fn bash_integration_reports_cwd_and_command_status_inside_a_session() {
+        if !Path::new("/bin/bash").exists() {
+            return;
+        }
+        // No manual `source`: tman injects its hooks into every bash it starts.
+        // Command-line reporting needs PS0 (bash 4.4+); macOS still ships bash 3.2 as /bin/bash.
+        let has_ps0 = std::process::Command::new("/bin/bash")
+            .args(["-c", "(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))"])
+            .status()
+            .is_ok_and(|status| status.success());
+        let dir = std::env::temp_dir().join(format!("tman-bash-hooks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut shell = ShellPane::with_shell(Path::new("/"), 24, 80, "/bin/bash".into()).unwrap();
+        let input = format!("cd '{}'; false\r", dir.display());
+        shell.write_input(input.as_bytes()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut events = Vec::new();
+        while Instant::now() < deadline
+            && !(events.iter().any(|event| matches!(event, ShellEvent::CommandFinished(1)))
+                && (!has_ps0 || events.iter().any(|event| matches!(event, ShellEvent::CommandLine(_)))))
+        {
+            events.extend(shell.wait_for_output(Duration::from_millis(25)).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(events.iter().any(|event| matches!(event, ShellEvent::Cwd(path) if *path == dir)));
+        assert!(events.iter().any(|event| matches!(event, ShellEvent::CommandFinished(1))));
+        if has_ps0 {
+            assert!(events.iter().any(
+                |event| matches!(event, ShellEvent::CommandLine(line) if line.starts_with("cd ") && line.ends_with("; false"))
+            ));
+        }
+        assert!(shell.prompt_ready());
+        assert_eq!(shell.name(), "bash");
+    }
+
+    #[test]
+    fn integration_files_are_private_and_wrap_the_users_bashrc() {
+        use std::os::unix::fs::PermissionsExt;
+        let rc = integration_file("bash").unwrap();
+        let text = std::fs::read_to_string(&rc).unwrap();
+        assert!(text.contains(". ~/.bashrc"));
+        assert!(text.contains("_tman_osc_precmd"));
+        let mode = std::fs::metadata(rc.parent().unwrap()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert!(integration_file("fish").unwrap().ends_with("init.fish"));
+        assert!(integration_file("zsh").is_none());
+        assert_eq!(fish_quote("/tmp/a b'c"), "'/tmp/a b\\'c'");
+    }
+
+    #[test]
     fn osc_events_survive_chunk_boundaries_and_st_termination() {
         let mut parser = OscParser::default();
-        let mut events = parser.feed(b"\x1b]7;file://localhost/tmp/a%20b\x1b");
+        let mut events = parser.feed(b"\x1b]633;E;git status -sb\x07\x1b]7;file://localhost/tmp/a%20b\x1b");
         events.extend(parser.feed(
             b"\\\x1b]133;B\x07\x1b]133;D;7\x07\x1b]133;A\x07",
         ));
         assert!(matches!(
             events.as_slice(),
             [
+                ReaderEvent::CommandLine(line),
                 ReaderEvent::Cwd(path),
                 ReaderEvent::CommandStarted,
                 ReaderEvent::CommandFinished(7),
                 ReaderEvent::PromptReady
-            ] if path == Path::new("/tmp/a b")
+            ] if path == Path::new("/tmp/a b") && line == "git status -sb"
         ));
     }
 

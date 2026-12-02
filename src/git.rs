@@ -82,15 +82,27 @@ pub fn toggle_stage(cwd: &Path, path: &Path, status: &str) {
 pub fn changed_files(cwd: &Path) -> Vec<(String, PathBuf)> {
     let Some(root) = git(cwd, &["rev-parse", "--show-toplevel"]) else { return vec![] };
     let root = PathBuf::from(root.trim());
-    git(cwd, &["status", "--porcelain=v1"])
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| l.len() > 3)
-        .map(|l| {
-            let p = l[3..].rsplit(" -> ").next().unwrap_or(&l[3..]).trim_matches('"');
-            (l[..2].to_string(), root.join(p))
-        })
+    // -z: paths are raw (no C-style quoting of spaces, quotes or non-ASCII names).
+    parse_status_z(&git(cwd, &["status", "--porcelain=v1", "-z"]).unwrap_or_default())
+        .into_iter()
+        .map(|(code, path)| (code, root.join(path)))
         .collect()
+}
+
+fn parse_status_z(out: &str) -> Vec<(String, String)> {
+    let mut entries = out.split('\0');
+    let mut v = vec![];
+    while let Some(entry) = entries.next() {
+        if entry.len() < 4 || !entry.is_char_boundary(3) {
+            continue;
+        }
+        let code = &entry[..2];
+        if code.contains('R') || code.contains('C') {
+            entries.next(); // rename/copy: the original path follows as its own field
+        }
+        v.push((code.to_string(), entry[3..].to_string()));
+    }
+    v
 }
 
 pub fn diff_preview(cwd: &Path, path: &Path, max: usize) -> Vec<String> {
@@ -101,14 +113,34 @@ pub fn diff_preview(cwd: &Path, path: &Path, max: usize) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// (branch_name, last_commit_subject)
-pub fn branches(cwd: &Path) -> Vec<(String, String)> {
-    git(cwd, &["for-each-ref", "--sort=-committerdate", "refs/heads", "refs/remotes", "--format=%(refname:short)|%(subject)"])
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| !l.ends_with("/HEAD") && !l.starts_with("origin/HEAD"))
+pub struct Branch {
+    /// What to show and to log: `main`, `origin/feature`.
+    pub name: String,
+    /// What to `git switch` to: remote branches drop their remote (`feature`), so git creates a
+    /// local tracking branch whatever the remote is called.
+    pub target: String,
+    pub subject: String,
+}
+
+pub fn branches(cwd: &Path) -> Vec<Branch> {
+    parse_branches(&git(cwd, &["for-each-ref", "--sort=-committerdate", "refs/heads", "refs/remotes", "--format=%(refname)|%(subject)"])
+        .unwrap_or_default())
+}
+
+fn parse_branches(out: &str) -> Vec<Branch> {
+    out.lines()
+        .filter_map(|l| l.split_once('|'))
+        .filter_map(|(refname, subject)| {
+            let subject = subject.trim().to_string();
+            if let Some(name) = refname.strip_prefix("refs/heads/") {
+                return Some(Branch { name: name.into(), target: name.into(), subject });
+            }
+            let name = refname.strip_prefix("refs/remotes/")?;
+            let (_remote, branch) = name.split_once('/')?;
+            // refs/remotes/<remote>/HEAD is a pointer, not a branch (its short name is just "origin").
+            (branch != "HEAD").then(|| Branch { name: name.into(), target: branch.into(), subject })
+        })
         .take(50)
-        .filter_map(|l| l.split_once('|').map(|(b, s)| (b.trim().to_string(), s.trim().to_string())))
         .collect()
 }
 
@@ -136,6 +168,24 @@ pub fn stash_preview(cwd: &Path, stash_ref: &str, max: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn branches_skip_remote_head_and_switch_any_remote_by_branch_name() {
+        let out = "refs/heads/main|init\nrefs/remotes/origin/HEAD|init\nrefs/remotes/origin/main|init\nrefs/remotes/fork/feat/x|wip\n";
+        let b = parse_branches(out);
+        let got: Vec<_> = b.iter().map(|b| (b.name.as_str(), b.target.as_str())).collect();
+        assert_eq!(got, [("main", "main"), ("origin/main", "main"), ("fork/feat/x", "feat/x")]);
+    }
+
+    #[test]
+    fn status_z_keeps_odd_paths_and_skips_rename_sources() {
+        let out = " M caf\u{e9} menu.txt\0R  new name.rs\0old name.rs\0?? \"quoted\".md\0";
+        assert_eq!(parse_status_z(out), [
+            (" M".to_string(), "caf\u{e9} menu.txt".to_string()),
+            ("R ".to_string(), "new name.rs".to_string()),
+            ("??".to_string(), "\"quoted\".md".to_string()),
+        ]);
+    }
+
     #[test]
     fn parses_branch_and_ahead_behind() {
         assert_eq!(parse_head("## main...origin/main [ahead 2, behind 1]"), ("main".into(), 2, 1));

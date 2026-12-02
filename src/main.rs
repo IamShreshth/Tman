@@ -1,5 +1,6 @@
 mod app;
 mod config;
+mod explain;
 mod fs;
 mod fuzzy;
 mod git;

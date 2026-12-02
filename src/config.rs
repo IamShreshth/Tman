@@ -11,7 +11,8 @@ accent = "cyan"       # cyan | blue | green | magenta | yellow | red | orange | 
 
 [shell]
 editor = ""           # empty = $VISUAL / $EDITOR / vi
-toggle_key = "shift+s" # switch between navigation and the embedded shell
+# toggle_key = "ctrl+space" # switch HUD <-> embedded shell; default: ctrl+space (Linux), shift+s (macOS)
+cd_on_quit = true     # quitting tman leaves your terminal in the embedded shell's folder
 
 [safety]
 confirm_destructive = true
@@ -22,7 +23,7 @@ confirm_destructive = true
 pub struct Ui { pub animations: bool, pub preview: bool, pub show_hidden: bool, pub accent: String }
 #[derive(Deserialize, Clone)]
 #[serde(default)]
-pub struct Shell { pub editor: String, pub toggle_key: String }
+pub struct Shell { pub editor: String, pub toggle_key: String, pub cd_on_quit: bool }
 #[derive(Deserialize, Clone)]
 #[serde(default)]
 pub struct Safety { pub confirm_destructive: bool }
@@ -37,9 +38,15 @@ pub struct Config {
 
 impl Default for Ui { fn default() -> Self { Ui { animations: true, preview: true, show_hidden: false, accent: "cyan".into() } } }
 impl Default for Shell {
-    fn default() -> Self { Shell { editor: String::new(), toggle_key: "shift+s".into() } }
+    fn default() -> Self { Shell { editor: String::new(), toggle_key: default_toggle_key().into(), cd_on_quit: true } }
 }
 impl Default for Safety { fn default() -> Self { Safety { confirm_destructive: true } } }
+
+/// Linux terminals reliably deliver Ctrl+Space (as NUL), and it never collides with typing. macOS
+/// binds Ctrl+Space to "switch input source" system-wide, so it keeps Shift+S there.
+pub fn default_toggle_key() -> &'static str {
+    if cfg!(target_os = "macos") { "shift+s" } else { "ctrl+space" }
+}
 
 pub fn path() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from)
@@ -226,10 +233,14 @@ mod tests {
     #[test]
     fn shell_toggle_key_has_a_default_and_can_be_configured() {
         let defaults: Config = toml::from_str(DEFAULT_TOML).unwrap();
-        assert_eq!(defaults.shell.toggle_key, "shift+s");
+        assert_eq!(defaults.shell.toggle_key, default_toggle_key());
 
         let custom: Config = toml::from_str("[shell]\neditor = \"vim\"\ntoggle_key = \"alt+space\"\n").unwrap();
         assert_eq!(custom.shell.toggle_key, "alt+space");
+        assert!(defaults.shell.cd_on_quit);
+        assert!(custom.shell.cd_on_quit, "missing key keeps the default");
+        let off: Config = toml::from_str("[shell]\ncd_on_quit = false\n").unwrap();
+        assert!(!off.shell.cd_on_quit);
     }
 
     #[test]
