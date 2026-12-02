@@ -14,12 +14,15 @@ enum ReaderEvent {
     PromptReady,
     CommandStarted,
     CommandFinished(i32),
+    CommandLine(String),
 }
 
 #[derive(Debug)]
 pub enum ShellEvent {
     Cwd(PathBuf),
     CommandFinished(i32),
+    /// The command line the user is about to run (reported by tman's shell hooks).
+    CommandLine(String),
 }
 
 pub struct ShellPane {
@@ -30,6 +33,7 @@ pub struct ShellPane {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     _reader_thread: JoinHandle<()>,
     size: PtySize,
+    name: String,
     cwd: PathBuf,
     exited: Option<u32>,
     reader_closed: bool,
@@ -56,6 +60,10 @@ impl ShellPane {
         };
         let pty_system = native_pty_system();
         let pair = pty_system.openpty(size).map_err(other_error)?;
+        let name = Path::new(&shell)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "shell".into());
         let mut command = CommandBuilder::new(shell);
         command.arg("-i");
         command.cwd(cwd);
@@ -63,6 +71,8 @@ impl ShellPane {
         command.env("TERM_PROGRAM", "tman");
         command.env("TMAN_SESSION", "1");
         command.env_remove("TERM_SESSION_ID");
+        // A snapshot of the *outer* shell's history; the wrapper deletes it when tman exits.
+        command.env_remove("TMAN_HISTORY_FILE");
         if supports_truecolor() {
             command.env("COLORTERM", "truecolor");
         } else {
@@ -95,6 +105,7 @@ impl ShellPane {
             child,
             _reader_thread: reader_thread,
             size,
+            name,
             cwd: cwd.to_path_buf(),
             exited: None,
             reader_closed: false,
@@ -189,6 +200,7 @@ impl ShellPane {
                 self.hooks_seen = true;
                 events.push(ShellEvent::CommandFinished(status));
             }
+            ReaderEvent::CommandLine(line) => events.push(ShellEvent::CommandLine(line)),
         }
         None
     }
@@ -233,6 +245,11 @@ impl ShellPane {
 
     pub fn cwd(&self) -> &Path {
         &self.cwd
+    }
+
+    /// The shell program's name (e.g. "bash"), for the tab bar.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn scrollback_by(&mut self, rows: isize) {
@@ -441,6 +458,10 @@ fn parse_osc(payload: &[u8]) -> Option<ReaderEvent> {
     if let Some(uri) = payload.strip_prefix("7;") {
         return file_uri_path(uri).map(ReaderEvent::Cwd);
     }
+    if let Some(line) = payload.strip_prefix("633;E;") {
+        let line = line.trim();
+        return (!line.is_empty()).then(|| ReaderEvent::CommandLine(line.to_string()));
+    }
     let marker = payload.strip_prefix("133;")?;
     match marker {
         "A" => Some(ReaderEvent::PromptReady),
@@ -621,31 +642,37 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut events = Vec::new();
         while Instant::now() < deadline
-            && !events.iter().any(|event| matches!(event, ShellEvent::CommandFinished(1)))
+            && !(events.iter().any(|event| matches!(event, ShellEvent::CommandFinished(1)))
+                && events.iter().any(|event| matches!(event, ShellEvent::CommandLine(_))))
         {
             events.extend(shell.wait_for_output(Duration::from_millis(25)).unwrap());
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(events.iter().any(|event| matches!(event, ShellEvent::Cwd(path) if *path == dir)));
         assert!(events.iter().any(|event| matches!(event, ShellEvent::CommandFinished(1))));
+        assert!(events.iter().any(
+            |event| matches!(event, ShellEvent::CommandLine(line) if line.starts_with("cd ") && line.ends_with("; false"))
+        ));
         assert!(shell.prompt_ready());
+        assert_eq!(shell.name(), "bash");
     }
 
     #[test]
     fn osc_events_survive_chunk_boundaries_and_st_termination() {
         let mut parser = OscParser::default();
-        let mut events = parser.feed(b"\x1b]7;file://localhost/tmp/a%20b\x1b");
+        let mut events = parser.feed(b"\x1b]633;E;git status -sb\x07\x1b]7;file://localhost/tmp/a%20b\x1b");
         events.extend(parser.feed(
             b"\\\x1b]133;B\x07\x1b]133;D;7\x07\x1b]133;A\x07",
         ));
         assert!(matches!(
             events.as_slice(),
             [
+                ReaderEvent::CommandLine(line),
                 ReaderEvent::Cwd(path),
                 ReaderEvent::CommandStarted,
                 ReaderEvent::CommandFinished(7),
                 ReaderEvent::PromptReady
-            ] if path == Path::new("/tmp/a b")
+            ] if path == Path::new("/tmp/a b") && line == "git status -sb"
         ));
     }
 

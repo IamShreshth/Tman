@@ -84,6 +84,9 @@ pub struct App {
     pub state: ListState,
     pub show_hidden: bool,
     hist: Option<Vec<String>>,
+    /// Commands run in the embedded shells this session, oldest first. The shell only writes its
+    /// history file on exit, so these would otherwise be missing from History.
+    session_hist: Vec<String>,
     /// tldr / whatis output per command, so the preview doesn't re-run them on every redraw.
     explain_cache: HashMap<String, Vec<String>>,
 }
@@ -95,7 +98,7 @@ impl App {
             mode: Mode::Menu, stack: vec![], items: vec![], filtered: vec![], sel: 0, query: String::new(),
             searching: false, overlay: None, preview: Preview::default(), ctx_cache: None, entered: Instant::now(),
             quit: false, result: None, notice: None, requested_action: None, state: ListState::default(), hist: None,
-            explain_cache: HashMap::new(),
+            explain_cache: HashMap::new(), session_hist: vec![],
         };
         a.rebuild();
         a
@@ -181,7 +184,9 @@ impl App {
             Mode::Find => tfs::walk(&self.cwd, self.show_hidden, 4, 5000).into_iter().map(|e| self.path_action(e.name, e.path, e.is_dir, &editor)).collect(),
             Mode::History => {
                 if self.hist.is_none() { self.hist = Some(history::load()); }
-                self.hist.as_ref().unwrap().iter().map(|c| act(c, "", "·", Outcome::Emit(Cmd::run(c.clone())))).collect()
+                let session = self.session_hist.iter().rev();
+                let saved = self.hist.as_ref().unwrap().iter().filter(|c| !self.session_hist.contains(c));
+                session.chain(saved).map(|c| act(c, "", "·", Outcome::Emit(Cmd::run(c.clone())))).collect()
             }
             Mode::Git => {
                 if self.git.is_none() { return vec![]; }
@@ -201,10 +206,9 @@ impl App {
                 let name = format!("{:<2} {}", st.trim(), p.strip_prefix(&self.cwd).unwrap_or(&p).display());
                 Item { path: Some(p.clone()), out: Outcome::Goto(Mode::Actions(p)), ..act(&name, &st, "·", Outcome::Goto(Mode::Menu)) }
             }).collect(),
-            Mode::GitBranches => git::branches(&self.cwd).into_iter().map(|(b, subj)| {
-                let target = b.strip_prefix("origin/").unwrap_or(&b);
-                let cmd = format!("git switch {}", tfs::shell_quote(target));
-                act(&b, &subj, "⎇", Outcome::Emit(Cmd::run(cmd)))
+            Mode::GitBranches => git::branches(&self.cwd).into_iter().map(|b| {
+                let cmd = format!("git switch {}", tfs::shell_quote(&b.target));
+                act(&b.name, &b.subject, "⎇", Outcome::Emit(Cmd::run(cmd)))
             }).collect(),
             Mode::GitStashes => git::stashes(&self.cwd).into_iter().map(|(r, desc)| {
                 let cmd = format!("git stash pop {}", tfs::shell_quote(&r));
@@ -348,6 +352,20 @@ impl App {
         self.git = git::info(&self.cwd);
         self.ctx_cache = None;
         self.rebuild();
+    }
+    /// Pasted text goes into the search box when it is open; otherwise it is ignored rather than
+    /// being replayed as hotkeys.
+    pub fn paste(&mut self, text: &str) {
+        if !self.searching || self.overlay.is_some() { return; }
+        let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        self.query.push_str(clean.trim_end());
+        self.refilter();
+    }
+    pub fn record_shell_command(&mut self, line: String) {
+        let line = line.trim().to_string();
+        if line.is_empty() { return; }
+        self.session_hist.retain(|c| *c != line);
+        self.session_hist.push(line);
     }
     pub fn refresh_after_shell_command(&mut self) {
         self.git = git::info(&self.cwd);
@@ -558,7 +576,8 @@ impl App {
         if self.cwd != self.start_cwd && !c.text.starts_with("cd ") && !matches!(self.mode, Mode::Explain | Mode::ExplainCmd(_)) {
             c.text = format!("cd -- {} && {}", tfs::shell_quote(&self.cwd.to_string_lossy()), c.text);
         }
-        if self.cfg.safety.confirm_destructive {
+        // Inserted commands only land in the prompt; the user still has to press Enter there.
+        if self.cfg.safety.confirm_destructive && c.exec {
             if let Some(r) = safety::classify(&c.text) { self.overlay = Some(Overlay::Danger(c, r)); return; }
         }
         if c.preview { self.overlay = Some(Overlay::Preview(c)); } else { self.finish(c); }
@@ -810,6 +829,38 @@ mod tests {
         press(&mut app, KeyCode::Enter);
         assert_eq!(app.mode, Mode::ExplainCmd("zzqtmanx".into()));
         assert!(app.items.iter().any(|i| i.name == "Open the full manual"));
+    }
+
+    #[test]
+    fn commands_run_in_the_embedded_shell_show_up_first_in_history() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.hist = Some(vec!["ls -la".into(), "git status".into()]);
+        app.record_shell_command("git status".into());
+        app.record_shell_command("  cargo test  ".into());
+        app.record_shell_command(String::new());
+        app.goto(Mode::History);
+        let names: Vec<_> = app.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["cargo test", "git status", "ls -la"]);
+    }
+
+    #[test]
+    fn paste_fills_the_search_box_and_never_fires_hotkeys() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.paste("q");
+        assert!(!app.quit && app.query.is_empty(), "paste outside search is ignored");
+        app.goto(Mode::Explain);
+        app.paste("tar\n");
+        assert_eq!(app.query, "tar");
+    }
+
+    #[test]
+    fn inserted_commands_skip_the_destructive_confirmation() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.emit(Cmd::edit("rm notes.txt"));
+        assert!(app.overlay.is_none());
+        assert_eq!(app.take_action(), Action::Insert("rm notes.txt".into()));
+        app.emit(Cmd::run("rm notes.txt"));
+        assert!(matches!(app.overlay, Some(Overlay::Danger(..))));
     }
 
     #[test]

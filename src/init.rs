@@ -11,6 +11,8 @@ _tman_osc_precmd() {
   printf '\e]133;A\a'
 }
 _tman_osc_preexec() {
+  # Inside a tman session, also report the command line so the HUD's History includes it.
+  [[ -n ${TMAN_SESSION:-} ]] && printf '\e]633;E;%s\a' "${1//[[:cntrl:]]/ }"
   printf '\e]133;B\a'
 }
 add-zsh-hook precmd _tman_osc_precmd
@@ -52,14 +54,24 @@ if [[ -n ${TMAN_SESSION:-} && -z ${_TMAN_HOOKED:-} ]]; then
     printf '\e]7;file://%s\a' "$uri_path"
     printf '\e]133;D;%d\a' "$exit_status"
     printf '\e]133;A\a'
+    _tman_last_hist=$(HISTTIMEFORMAT= builtin history 1)
     return "$exit_status"
+  }
+  # Runs (in a subshell, via PS0) right before each command: report the line just entered so the
+  # HUD's History includes it. Skipped when history didn't change (e.g. HISTCONTROL=ignorespace).
+  _tman_osc_cmdline() {
+    local line
+    line=$(HISTTIMEFORMAT= builtin history 1)
+    [[ -z $line || $line == "$_tman_last_hist" ]] && return
+    line=${line#*[0-9]  }
+    printf '\e]633;E;%s\a' "${line//[[:cntrl:]]/ }"
   }
   if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
     PROMPT_COMMAND=(_tman_osc_precmd "${PROMPT_COMMAND[@]}")
   else
     PROMPT_COMMAND="_tman_osc_precmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
   fi
-  PS0=$'\e]133;B\a'"${PS0:-}"
+  PS0=$'\e]133;B\a''$(_tman_osc_cmdline)'"${PS0:-}"
 fi
 tman() {
   if [[ $# -eq 0 || "$1" == "ui" || "$1" == "--overlay" ]]; then
@@ -99,6 +111,7 @@ if set -q TMAN_SESSION; and not set -q _TMAN_HOOKED
     printf '\e]133;A\a'
   end
   function _tman_osc_preexec --on-event fish_preexec
+    printf '\e]633;E;%s\a' (string replace -ra '[[:cntrl:]]' ' ' -- $argv[1])
     printf '\e]133;B\a'
   end
 end
@@ -153,7 +166,9 @@ mod tests {
         assert!(bash.contains("command tman ui"));
         assert!(bash.contains("command tman --overlay"));
         assert!(bash.contains("_tman_osc_precmd"));
-        assert!(bash.contains(r"PS0=$'\e]133;B\a'"));
+        assert!(bash.contains(r"PS0=$'\e]133;B\a''$(_tman_osc_cmdline)'"));
+        assert!(zsh.contains(r"printf '\e]633;E;%s\a'"));
+        assert!(fish.contains(r"printf '\e]633;E;%s\a'"));
         assert!(bash.contains("eval \"$cmd\""));
         assert!(bash.contains("history -s -- \"$cmd\""));
         assert!(fish.contains("function tman"));

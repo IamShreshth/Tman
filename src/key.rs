@@ -79,33 +79,36 @@ impl ToggleKey {
 pub fn encode_key(event: KeyEvent, application_cursor: bool) -> Vec<u8> {
     let control = event.modifiers.contains(KeyModifiers::CONTROL);
     let alt = event.modifiers.contains(KeyModifiers::ALT);
+    // xterm modifier parameter: 1 + Shift(1) + Alt(2) + Ctrl(4). Keys that have a CSI form carry
+    // it there (Ctrl+Left = ESC[1;5D), so word-jumps and selections work in the embedded shell.
+    let modifier = 1
+        + u8::from(event.modifiers.contains(KeyModifiers::SHIFT))
+        + 2 * u8::from(alt)
+        + 4 * u8::from(control);
+    let csi_letter = |letter: u8| -> Vec<u8> { format!("\x1b[1;{modifier}{}", letter as char).into_bytes() };
+    let csi_tilde = |code: u8| -> Vec<u8> {
+        if modifier > 1 { format!("\x1b[{code};{modifier}~") } else { format!("\x1b[{code}~") }.into_bytes()
+    };
+    let cursor_key = |letter: u8| -> Vec<u8> {
+        if modifier > 1 { csi_letter(letter) } else { arrow(letter, application_cursor) }
+    };
     let mut bytes = match event.code {
-        KeyCode::Char(character) => {
-            if control {
-                control_character(character).into_iter().collect()
-            } else {
-                let mut encoded = [0; 4];
-                character.encode_utf8(&mut encoded).as_bytes().to_vec()
-            }
-        }
-        KeyCode::Enter => b"\r".to_vec(),
-        KeyCode::Backspace => vec![0x7f],
-        KeyCode::Tab => b"\t".to_vec(),
-        KeyCode::BackTab => b"\x1b[Z".to_vec(),
-        KeyCode::Esc => vec![0x1b],
-        KeyCode::Up => arrow(b'A', application_cursor),
-        KeyCode::Down => arrow(b'B', application_cursor),
-        KeyCode::Right => arrow(b'C', application_cursor),
-        KeyCode::Left => arrow(b'D', application_cursor),
-        KeyCode::Home => b"\x1b[H".to_vec(),
-        KeyCode::End => b"\x1b[F".to_vec(),
-        KeyCode::PageUp => b"\x1b[5~".to_vec(),
-        KeyCode::PageDown => b"\x1b[6~".to_vec(),
-        KeyCode::Delete => b"\x1b[3~".to_vec(),
-        KeyCode::Insert => b"\x1b[2~".to_vec(),
-        KeyCode::F(number @ 1..=4) => vec![0x1b, b'O', b'P' + number - 1],
+        KeyCode::Up => return cursor_key(b'A'),
+        KeyCode::Down => return cursor_key(b'B'),
+        KeyCode::Right => return cursor_key(b'C'),
+        KeyCode::Left => return cursor_key(b'D'),
+        KeyCode::Home if modifier > 1 => return csi_letter(b'H'),
+        KeyCode::End if modifier > 1 => return csi_letter(b'F'),
+        KeyCode::Home => return b"\x1b[H".to_vec(),
+        KeyCode::End => return b"\x1b[F".to_vec(),
+        KeyCode::PageUp => return csi_tilde(5),
+        KeyCode::PageDown => return csi_tilde(6),
+        KeyCode::Delete => return csi_tilde(3),
+        KeyCode::Insert => return csi_tilde(2),
+        KeyCode::F(number @ 1..=4) if modifier > 1 => return csi_letter(b'P' + number - 1),
+        KeyCode::F(number @ 1..=4) => return vec![0x1b, b'O', b'P' + number - 1],
         KeyCode::F(number @ 5..=12) => {
-            let code = match number {
+            return csi_tilde(match number {
                 5 => 15,
                 6 => 17,
                 7 => 18,
@@ -115,9 +118,23 @@ pub fn encode_key(event: KeyEvent, application_cursor: bool) -> Vec<u8> {
                 11 => 23,
                 12 => 24,
                 _ => unreachable!(),
-            };
-            format!("\x1b[{code}~").into_bytes()
+            });
         }
+        KeyCode::Char(character) => {
+            if control {
+                control_character(character).into_iter().collect()
+            } else {
+                let mut encoded = [0; 4];
+                character.encode_utf8(&mut encoded).as_bytes().to_vec()
+            }
+        }
+        KeyCode::Enter => b"\r".to_vec(),
+        // Ctrl+Backspace sends ^H like xterm, which shells commonly bind to delete-word.
+        KeyCode::Backspace if control => vec![0x08],
+        KeyCode::Backspace => vec![0x7f],
+        KeyCode::Tab => b"\t".to_vec(),
+        KeyCode::BackTab => b"\x1b[Z".to_vec(),
+        KeyCode::Esc => vec![0x1b],
         _ => Vec::new(),
     };
     if alt && !bytes.is_empty() {
@@ -304,6 +321,22 @@ mod tests {
             encode_key(key(KeyCode::F(12), KeyModifiers::NONE), false),
             b"\x1b[24~"
         );
+    }
+
+    #[test]
+    fn keeps_modifiers_on_cursor_and_editing_keys() {
+        let enc = |code, mods| encode_key(key(code, mods), false);
+        assert_eq!(enc(KeyCode::Left, KeyModifiers::CONTROL), b"\x1b[1;5D");
+        assert_eq!(enc(KeyCode::Right, KeyModifiers::ALT), b"\x1b[1;3C");
+        assert_eq!(enc(KeyCode::Up, KeyModifiers::SHIFT), b"\x1b[1;2A");
+        assert_eq!(enc(KeyCode::End, KeyModifiers::SHIFT | KeyModifiers::CONTROL), b"\x1b[1;6F");
+        assert_eq!(enc(KeyCode::Delete, KeyModifiers::CONTROL), b"\x1b[3;5~");
+        assert_eq!(enc(KeyCode::Delete, KeyModifiers::NONE), b"\x1b[3~");
+        assert_eq!(enc(KeyCode::F(1), KeyModifiers::SHIFT), b"\x1b[1;2P");
+        assert_eq!(enc(KeyCode::Backspace, KeyModifiers::CONTROL), b"\x08");
+        assert_eq!(enc(KeyCode::Backspace, KeyModifiers::ALT), b"\x1b\x7f");
+        // Modified cursor keys never use the application-cursor (SS3) form.
+        assert_eq!(encode_key(key(KeyCode::Left, KeyModifiers::CONTROL), true), b"\x1b[1;5D");
     }
 
     #[test]
