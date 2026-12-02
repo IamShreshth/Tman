@@ -1,6 +1,7 @@
-use crate::{config::Config, fs as tfs, fuzzy, git, history, run, safety, sys};
+use crate::{config::Config, explain, fs as tfs, fuzzy, git, history, run, safety, sys};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -14,7 +15,7 @@ impl Cmd {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Mode { Menu, Files, History, Find, Git, GitFiles, GitBranches, GitStashes, Run, Ports, Actions(PathBuf), Theme, Bookmarks }
+pub enum Mode { Menu, Files, History, Find, Git, GitFiles, GitBranches, GitStashes, Run, Ports, Actions(PathBuf), Theme, Bookmarks, Explain, ExplainCmd(String) }
 impl Mode {
     pub fn title(&self) -> &'static str {
         match self {
@@ -22,9 +23,10 @@ impl Mode {
             Mode::Git => "GIT", Mode::GitFiles => "CHANGED FILES", Mode::GitBranches => "BRANCHES", Mode::GitStashes => "STASHES",
             Mode::Run => "RUN", Mode::Ports => "ACTIVE PORTS", Mode::Actions(_) => "FILE ACTIONS",
             Mode::Theme => "THEMES", Mode::Bookmarks => "BOOKMARKS",
+            Mode::Explain | Mode::ExplainCmd(_) => "EXPLAIN",
         }
     }
-    pub fn auto_search(&self) -> bool { matches!(self, Mode::History | Mode::Find) }
+    pub fn auto_search(&self) -> bool { matches!(self, Mode::History | Mode::Find | Mode::Explain) }
 }
 
 /// What selecting a menu item does. UI never knows about git/files/etc: it only sees items.
@@ -40,6 +42,8 @@ pub struct Item {
     pub path: Option<PathBuf>,
     pub is_dir: bool,
 }
+/// Marks the synthetic "Look up <query>" row in Explain mode.
+const LOOKUP_ICON: &str = "⌕";
 fn act(name: &str, desc: &str, icon: &'static str, out: Outcome) -> Item {
     Item { name: name.into(), desc: desc.into(), icon, out, path: None, is_dir: false }
 }
@@ -80,6 +84,8 @@ pub struct App {
     pub state: ListState,
     pub show_hidden: bool,
     hist: Option<Vec<String>>,
+    /// tldr / whatis output per command, so the preview doesn't re-run them on every redraw.
+    explain_cache: HashMap<String, Vec<String>>,
 }
 
 impl App {
@@ -89,6 +95,7 @@ impl App {
             mode: Mode::Menu, stack: vec![], items: vec![], filtered: vec![], sel: 0, query: String::new(),
             searching: false, overlay: None, preview: Preview::default(), ctx_cache: None, entered: Instant::now(),
             quit: false, result: None, notice: None, requested_action: None, state: ListState::default(), hist: None,
+            explain_cache: HashMap::new(),
         };
         a.rebuild();
         a
@@ -115,6 +122,7 @@ impl App {
                 act("Git", "Repository state and operations", "⎇", Outcome::Goto(Mode::Git)),
                 act("Run", "Commands discovered in this project", "▶", Outcome::Goto(Mode::Run)),
                 act("Ports", "Inspect listening ports & kill processes", "◉", Outcome::Goto(Mode::Ports)),
+                act("Explain", "What a command does, in plain words (no man-page jargon)", "?", Outcome::Goto(Mode::Explain)),
                 act("Theme", "Choose an accent color theme", "#", Outcome::Goto(Mode::Theme)),
             ],
             Mode::Bookmarks => {
@@ -154,6 +162,21 @@ impl App {
                     act(&display_name, desc, icon, Outcome::Theme(name.to_string()))
                 }).collect()
             },
+            Mode::Explain => explain::PAGES.iter()
+                .map(|page| act(page.name, page.summary, "?", Outcome::Goto(Mode::ExplainCmd(page.name.into()))))
+                .collect(),
+            Mode::ExplainCmd(name) => {
+                let mut v: Vec<Item> = explain::lookup(&name).map(|page| page.examples.iter()
+                    .map(|(what, cmd)| act(what, cmd, "›", Outcome::Emit(Cmd::edit(*cmd))))
+                    .collect()).unwrap_or_default();
+                if explain::is_lookup_safe(&name) {
+                    if explain::lookup(&name).is_none() {
+                        v.push(act("Show its built-in help", &format!("{name} --help"), "›", Outcome::Emit(Cmd::edit(format!("{name} --help")))));
+                    }
+                    v.push(act("Open the full manual", &format!("man {name}"), "›", Outcome::Emit(Cmd::run(format!("man {name}")))));
+                }
+                v
+            }
             Mode::Files => tfs::list_dir(&self.cwd, self.show_hidden).into_iter().map(|e| self.path_action(e.name, e.path, e.is_dir, &editor)).collect(),
             Mode::Find => tfs::walk(&self.cwd, self.show_hidden, 4, 5000).into_iter().map(|e| self.path_action(e.name, e.path, e.is_dir, &editor)).collect(),
             Mode::History => {
@@ -265,10 +288,21 @@ impl App {
         self.update_preview();
     }
     fn refilter(&mut self) {
+        if self.mode == Mode::Explain {
+            self.items.retain(|item| item.icon != LOOKUP_ICON);
+        }
         let q = &self.query;
         let mut v: Vec<(usize, i64)> = self.items.iter().enumerate().filter_map(|(i, a)| fuzzy::score(q, &a.name).map(|s| (i, s))).collect();
         if !q.is_empty() { v.sort_by(|a, b| b.1.cmp(&a.1)); }
         self.filtered = v.into_iter().map(|x| x.0).collect();
+        if self.mode == Mode::Explain {
+            // Any command can be explained, not just the built-in ones: offer a lookup for the query.
+            let name = explain::command_name(&self.query).to_string();
+            if explain::is_lookup_safe(&name) && explain::lookup(&name).is_none() {
+                self.items.push(act(&format!("Look up \"{name}\""), "Not in tman's list: try tldr / whatis / man", LOOKUP_ICON, Outcome::Goto(Mode::ExplainCmd(name))));
+                self.filtered.push(self.items.len() - 1);
+            }
+        }
         self.sel = 0;
         self.update_preview();
     }
@@ -390,6 +424,20 @@ impl App {
                 }
                 Preview { title: format!("BOOKMARK: {}", a.name), lines }
             }
+            Mode::Explain => {
+                let name = match &a.out { Outcome::Goto(Mode::ExplainCmd(n)) => n.clone(), _ => a.name.clone() };
+                let lines = if a.icon == LOOKUP_ICON && !self.explain_cache.contains_key(&name) {
+                    // Don't run tldr/whatis on every keystroke while the name is still being typed.
+                    vec![format!("Press Enter to look up \"{name}\" with tldr / whatis.")]
+                } else {
+                    self.explain_lines(&name, None)
+                };
+                Preview { title: name, lines }
+            }
+            Mode::ExplainCmd(name) => {
+                let picked = match &a.out { Outcome::Emit(c) => Some((a.name.clone(), c.text.clone())), _ => None };
+                Preview { title: name.clone(), lines: self.explain_lines(&name, picked) }
+            }
             Mode::Theme => {
                 let color_name = a.name.trim_end_matches("  [active]");
                 let lines = vec![
@@ -416,6 +464,50 @@ impl App {
                 Preview { title: a.name.clone(), lines }
             }
         };
+    }
+    fn explain_lines(&mut self, name: &str, picked: Option<(String, String)>) -> Vec<String> {
+        let mut l = vec![];
+        if let Some(page) = explain::lookup(name) {
+            l.push("━━━ WHAT IT DOES ━━━━━━━━━━━━━━━━━━━━━".into());
+            l.push(format!("  {}", page.summary));
+            l.push(String::new());
+            match picked {
+                Some((what, cmd)) => {
+                    l.push("━━━ THIS EXAMPLE ━━━━━━━━━━━━━━━━━━━━━".into());
+                    l.push(format!("  {what}"));
+                    l.push(format!("  $ {cmd}"));
+                    if let Some(r) = safety::classify(&cmd) { l.push(String::new()); l.push(format!("[WARN] {r}")); }
+                    l.push(String::new());
+                    l.push("Enter puts it in your shell so you can change the names first;".into());
+                    l.push("it only runs when you press Enter there.".into());
+                }
+                None => {
+                    l.push("━━━ COMMON USES ━━━━━━━━━━━━━━━━━━━━━━".into());
+                    for (what, cmd) in page.examples {
+                        l.push(format!("  {what}"));
+                        l.push(format!("    $ {cmd}"));
+                    }
+                    l.push(String::new());
+                    l.push("Enter: pick an example to drop into your shell.".into());
+                }
+            }
+            return l;
+        }
+        if !explain::is_lookup_safe(name) {
+            return vec!["Type a command name, e.g. tar, grep, chmod.".into()];
+        }
+        let found = self.explain_cache.entry(name.to_string()).or_insert_with(|| explain::external(name)).clone();
+        l.push(format!("━━━ {name} ━━━━━━━━━━━━━━━━━━━━━━━━━━━━"));
+        if found.is_empty() {
+            l.push("  tman has no plain-English page for this one, and neither".into());
+            l.push("  `tldr` nor `whatis` knew it. Is it installed? Try its --help.".into());
+            l.push(String::new());
+            l.push("Tip: install tldr for short, example-first help on almost".into());
+            l.push("any command (sudo dnf install tldr / sudo apt install tldr).".into());
+        } else {
+            l.extend(found);
+        }
+        l
     }
     fn cached_context(&mut self) -> Preview {
         if let Some(c) = &self.ctx_cache { return c.clone(); }
@@ -463,7 +555,7 @@ impl App {
     // ---------- output ----------
     fn emit(&mut self, mut c: Cmd) {
         // The shell's real cwd is start_cwd; if we browsed elsewhere, make that explicit in the command.
-        if self.cwd != self.start_cwd && !c.text.starts_with("cd ") {
+        if self.cwd != self.start_cwd && !c.text.starts_with("cd ") && !matches!(self.mode, Mode::Explain | Mode::ExplainCmd(_)) {
             c.text = format!("cd -- {} && {}", tfs::shell_quote(&self.cwd.to_string_lossy()), c.text);
         }
         if self.cfg.safety.confirm_destructive {
@@ -541,7 +633,7 @@ impl App {
             KeyCode::Left if !self.searching || self.query.is_empty() => { if self.mode == Mode::Files { self.parent() } else { self.back() } }
             KeyCode::Right if !self.searching || self.query.is_empty() => match (&self.mode, self.current()) {
                 (Mode::Files, Some(i)) => { if self.items[i].is_dir { let p = self.items[i].path.clone().unwrap(); self.chdir(p, None); } }
-                (Mode::Menu | Mode::Git | Mode::GitFiles | Mode::Run, Some(_)) => self.activate(false),
+                (Mode::Menu | Mode::Git | Mode::GitFiles | Mode::Run | Mode::Explain, Some(_)) => self.activate(false),
                 _ => {}
             },
             KeyCode::Char(c) if !ctrl && self.searching => { self.query.push(c); self.refilter(); }
@@ -680,6 +772,44 @@ mod tests {
         app.refresh_after_shell_command();
         app.follow_shell_cwd(cwd.join("missing-tman-test-directory"));
         assert_eq!(app.cwd, cwd);
+    }
+
+    fn press(app: &mut App, code: KeyCode) -> Action {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn explain_mode_shows_plain_help_and_inserts_examples_without_running_them() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.goto(Mode::Explain);
+        assert!(app.searching, "explain mode starts with the search box open");
+        for c in "tar".chars() { press(&mut app, KeyCode::Char(c)); }
+        let top = app.current().map(|i| app.items[i].name.clone());
+        assert_eq!(top.as_deref(), Some("tar"));
+        assert!(app.preview.lines.iter().any(|l| l.contains("Packs many files")));
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::ExplainCmd("tar".into()));
+        assert!(app.items.iter().any(|i| i.name == "Open the full manual"));
+        let action = press(&mut app, KeyCode::Enter);
+        assert!(matches!(action, Action::Insert(cmd) if cmd.starts_with("tar ")), "examples are inserted for editing, never run");
+    }
+
+    #[test]
+    fn explain_mode_offers_a_lookup_for_unknown_commands_without_running_it_while_typing() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.goto(Mode::Explain);
+        for c in "zzqtman".chars() { press(&mut app, KeyCode::Char(c)); }
+        let row = app.current().map(|i| app.items[i].clone()).unwrap();
+        assert_eq!(row.icon, LOOKUP_ICON);
+        assert!(app.explain_cache.is_empty(), "no external lookup while typing");
+        assert!(app.preview.lines[0].starts_with("Press Enter"));
+        // Typing more replaces the lookup row instead of piling up new ones.
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.items.iter().filter(|i| i.icon == LOOKUP_ICON).count(), 1);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::ExplainCmd("zzqtmanx".into()));
+        assert!(app.items.iter().any(|i| i.name == "Open the full manual"));
     }
 
     #[test]

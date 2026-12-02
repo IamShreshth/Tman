@@ -105,6 +105,7 @@ See [docs/linux.md](docs/linux.md) for clipboard and distro notes.
 │                         │  ⌕ Search              │
 │                         │  ⎇ Git                 │
 │                         │  ▶ Run                 │
+│                         │  ? Explain             │
 ├─────────────────────────┴────────────────────────│
 │  ^Space Switch  h HUD  v Copy  Ctrl+T New tab  … │  ← footer
 └──────────────────────────────────────────────────┘
@@ -157,6 +158,14 @@ See [docs/linux.md](docs/linux.md) for clipboard and distro notes.
 | `Esc` | Any view | Clear search / close modal; at the top level, focus the shell (never quits the session) |
 | `Ctrl+C` | Any view | Focus the shell (does not quit, so running programs survive) |
 | `q` / `Ctrl+D` | Any view | Quit tman |
+
+### Explain (plain-English command help)
+
+Man pages are thorough but hard to read. **Menu → Explain** gives you the short version:
+
+- Type a command name (`tar`, `chmod`, `rsync`, `systemctl`, …) to see **what it does in everyday words** plus its most common uses.
+- `Enter` lists the examples; `Enter` on one puts it **in your shell's prompt for editing**. Nothing runs until you press Enter in the shell.
+- Around 60 everyday commands are built in (ls, grep, find, tar, chmod, ssh, git, dnf, apt, systemctl, …). For anything else, tman shows [`tldr`](https://tldr.sh) if it's installed, otherwise the one-line `whatis` summary, and offers `--help` or the full `man` page.
 
 ### Copy mode (`COPY` mode)
 

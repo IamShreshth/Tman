@@ -1127,6 +1127,8 @@ fn footer_keys(mode: &Mode, searching: bool, overlay: bool) -> Vec<(&'static str
         Mode::Find => &[("type", "Search"), ("↑↓", "Move"), ("Enter", "cd / open"), ("Tab", "Actions"), ("←", "Back"), ("Esc", "Close")][..],
         Mode::GitFiles => &[("↑↓", "Move"), ("Space", "Stage/Unstage"), ("Enter", "Actions"), ("/", "Search"), ("←", "Back"), ("Esc", "Close")][..],
         Mode::Theme => &[("↑↓", "Move"), ("Enter", "Apply & Save"), ("←", "Back"), ("Esc", "Close")][..],
+        Mode::Explain => &[("type", "Command name"), ("↑↓", "Move"), ("Enter", "Examples"), ("←", "Back"), ("Esc", "Close")][..],
+        Mode::ExplainCmd(_) => &[("↑↓", "Move"), ("Enter", "Put in shell"), ("←", "Back"), ("Esc", "Close")][..],
         _ => &[("↑↓", "Move"), ("Enter", "Select"), ("Tab", "Edit first"), ("←", "Back"), ("/", "Search"), ("Esc", "Close")][..],
     }.to_vec();
     if !searching && !matches!(mode, Mode::Menu) {
