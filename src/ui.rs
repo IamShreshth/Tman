@@ -90,12 +90,13 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
         ));
     }
     let mut session_mode = SessionMode::Nav;
-    let mut hud_visible = true;
+    let mut panes = Panes::default();
+    let mut dragging = false;
     let mut shells = if overlay_mode {
         Vec::new()
     } else {
         let size = term.size()?;
-        let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
+        let (shell_rows, shell_cols) = shell_size(size.width, size.height, panes);
         vec![ShellPane::new(&app.cwd, shell_rows, shell_cols)?]
     };
     let mut active_tab = 0usize;
@@ -130,7 +131,7 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
             continue;
         }
         let size = term.size()?;
-        let (shell_rows, shell_cols) = shell_size(size.width, size.height, hud_visible);
+        let (shell_rows, shell_cols) = shell_size(size.width, size.height, panes);
         for shell in &mut shells {
             shell.resize(shell_rows, shell_cols)?;
         }
@@ -140,7 +141,7 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
             &shells,
             active_tab,
             session_mode,
-            hud_visible,
+            panes,
             copy_mode,
         ))?;
         if app.quit || stop.load(Ordering::Relaxed) { break; }
@@ -239,9 +240,13 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                 Event::Key(k) if k.kind == KeyEventKind::Press && toggle_key.matches(k) => {
                     copy_mode = None;
                     session_mode = match session_mode {
+                        SessionMode::Nav if !panes.shell => {
+                            panes.shell = true;
+                            SessionMode::Shell
+                        }
                         SessionMode::Nav => SessionMode::Shell,
                         SessionMode::Shell => {
-                            hud_visible = true;
+                            panes.hud = true;
                             SessionMode::Nav
                         }
                     };
@@ -289,12 +294,27 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                     && session_mode == SessionMode::Nav
                     && !app.searching =>
                 {
-                    hud_visible = !hud_visible;
-                    session_mode = if hud_visible {
+                    if panes.shell {
+                        panes.hud = !panes.hud;
+                    } else {
+                        // Never hide both: with the shell already hidden, swap the two.
+                        panes.shell = true;
+                        panes.hud = false;
+                    }
+                    session_mode = if panes.hud {
                         SessionMode::Nav
                     } else {
                         SessionMode::Shell
                     };
+                }
+                Event::Key(k) if k.kind == KeyEventKind::Press
+                    && k.code == KeyCode::Char('S')
+                    && !k.modifiers.contains(KeyModifiers::CONTROL)
+                    && app.overlay.is_none()
+                    && session_mode == SessionMode::Nav
+                    && !app.searching =>
+                {
+                    toggle_shell(&mut panes, &mut session_mode, &mut copy_mode);
                 }
                 Event::Key(k) if session_mode == SessionMode::Shell
                     && k.kind == KeyEventKind::Press
@@ -321,7 +341,7 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                     && !app.searching
                     && app.overlay.is_none() =>
                 {
-                    let (rows, cols) = shell_size(size.width, size.height, hud_visible);
+                    let (rows, cols) = shell_size(size.width, size.height, panes);
                     shells.push(ShellPane::new(&app.cwd, rows, cols)?);
                     active_tab = shells.len() - 1;
                     copy_mode = None;
@@ -412,6 +432,27 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                     shell.write_input(&bytes)?;
                 }
                 Event::Paste(text) if session_mode == SessionMode::Nav => app.paste(&text),
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && app.overlay.is_none()
+                    && on_shell_button(size.width, size.height, panes.shell, mouse.column, mouse.row) =>
+                {
+                    toggle_shell(&mut panes, &mut session_mode, &mut copy_mode);
+                }
+                Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+                    && app.overlay.is_none()
+                    && body_area(size.width, size.height)
+                        .is_some_and(|body| on_divider(body, panes, mouse.column, mouse.row)) =>
+                {
+                    dragging = true;
+                }
+                Event::Mouse(mouse) if dragging && mouse.kind == MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Some(body) = body_area(size.width, size.height) {
+                        panes.split = split_at(body, mouse.column, mouse.row);
+                    }
+                }
+                Event::Mouse(mouse) if dragging && mouse.kind == MouseEventKind::Up(MouseButton::Left) => {
+                    dragging = false;
+                }
                 Event::Mouse(_) if clicked_tab.is_some() && app.overlay.is_none() => {
                     if let Some(index) = clicked_tab {
                         copy_mode = None;
@@ -420,7 +461,7 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                     }
                 }
                 Event::Mouse(mouse) if mouse.kind == MouseEventKind::Down(MouseButton::Left)
-                    && hud_visible
+                    && panes.hud
                     && app.overlay.is_none()
                     && copy_mode.is_none()
                     && list_row(&app, mouse).is_some() =>
@@ -438,7 +479,7 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                         }
                     }
                 }
-                Event::Mouse(mouse) if hud_visible
+                Event::Mouse(mouse) if panes.hud
                     && app.overlay.is_none()
                     && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
                     && list_row(&app, mouse).is_some() =>
@@ -450,11 +491,11 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                 {
                     shell.scrollback_by(if mouse.kind == MouseEventKind::ScrollUp { 5 } else { -5 });
                 }
-                Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible))
+                Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, panes))
                     && session_mode == SessionMode::Shell
                     && shell.mouse_protocol_mode() != vt100::MouseProtocolMode::None =>
                 {
-                    let area = shell_pane_area(size.width, size.height, hud_visible);
+                    let area = shell_pane_area(size.width, size.height, panes);
                     let mouse = localize_mouse(mouse, area);
                     let bytes = encode_mouse(mouse, shell.mouse_protocol_encoding());
                     shell.write_input(&bytes)?;
@@ -463,17 +504,17 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
                     && session_mode == SessionMode::Nav
                     && copy_mode.is_none()
                     && app.overlay.is_none()
-                    && is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible)) =>
+                    && is_shell_area(mouse, shell_pane_area(size.width, size.height, panes)) =>
                 {
                     session_mode = SessionMode::Shell;
                 }
-                Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, hud_visible))
+                Event::Mouse(mouse) if is_shell_area(mouse, shell_pane_area(size.width, size.height, panes))
                     && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) =>
                 {
                     shell.scrollback_by(if mouse.kind == MouseEventKind::ScrollUp { 5 } else { -5 });
                 }
                 Event::Resize(width, height) => {
-                    let (rows, cols) = shell_size(width, height, hud_visible);
+                    let (rows, cols) = shell_size(width, height, panes);
                     for shell in &mut shells {
                         shell.resize(rows, cols)?;
                     }
@@ -595,8 +636,32 @@ fn tab_at(shells: &[ShellPane], width: u16, height: u16, column: u16, row: u16) 
     None
 }
 
+fn shell_button_label(shell_visible: bool) -> &'static str {
+    if shell_visible { " ◧ hide shell " } else { " ▣ show shell " }
+}
+
+/// True when (column, row) is on the hide/show shell button at the right end of the tab bar.
+fn on_shell_button(width: u16, height: u16, shell_visible: bool, column: u16, row: u16) -> bool {
+    if width < 40 || height < 10 || row != 3 {
+        return false;
+    }
+    let w = UnicodeWidthStr::width(shell_button_label(shell_visible)) as u16;
+    column >= width.saturating_sub(w) && column < width
+}
+
 fn tab_label(index: usize, name: &str) -> String {
     format!(" {} {} ", index + 1, name)
+}
+
+/// Hides or shows the shell pane. With it hidden only the HUD is drawn (the shell keeps running).
+fn toggle_shell(panes: &mut Panes, session_mode: &mut SessionMode, copy_mode: &mut Option<CopyMode>) {
+    panes.shell = !panes.shell;
+    *copy_mode = None;
+    if panes.shell {
+        return;
+    }
+    panes.hud = true;
+    *session_mode = SessionMode::Nav;
 }
 
 /// Row (relative to the first visible item) of the HUD list under the mouse.
@@ -841,7 +906,7 @@ fn draw(
     shells: &[ShellPane],
     active_tab: usize,
     session_mode: SessionMode,
-    hud_visible: bool,
+    panes: Panes,
     copy_mode: Option<CopyMode>,
 ) {
     let area = f.size();
@@ -878,9 +943,8 @@ fn draw(
         rows[0],
     );
 
-    draw_tab_bar(f, shells, active_tab, rows[1], acc);
-    let (shell_area, hud_area) = main_areas(rows[2], hud_visible);
-    let shell = &shells[active_tab];
+    draw_tab_bar(f, shells, active_tab, rows[1], acc, panes.shell);
+    let (shell_area, hud_area) = main_areas(rows[2], panes);
     let selected_rows = copy_mode.map(|mode| {
         (
             mode.anchor.min(mode.cursor),
@@ -888,14 +952,16 @@ fn draw(
             mode.cursor,
         )
     });
-    draw_shell(
-        f,
-        shell,
-        shell_area,
-        acc,
-        !hud_visible || session_mode == SessionMode::Shell || copy_mode.is_some(),
-        selected_rows,
-    );
+    if let Some(shell_area) = shell_area {
+        draw_shell(
+            f,
+            &shells[active_tab],
+            shell_area,
+            acc,
+            !panes.hud || session_mode == SessionMode::Shell || copy_mode.is_some(),
+            selected_rows,
+        );
+    }
     if let Some(hud_area) = hud_area {
         draw_hud(
             f,
@@ -910,7 +976,7 @@ fn draw(
         Paragraph::new(if copy_mode.is_some() {
             copy_footer(app)
         } else {
-            footer(app, acc, rows[3].width, session_mode, hud_visible)
+            footer(app, acc, rows[3].width, session_mode, panes)
         }),
         rows[3],
     );
@@ -923,7 +989,15 @@ struct CopyMode {
     cursor: u16,
 }
 
-fn draw_tab_bar(f: &mut Frame, shells: &[ShellPane], active_tab: usize, area: Rect, accent: Color) {
+fn draw_tab_bar(f: &mut Frame, shells: &[ShellPane], active_tab: usize, area: Rect, accent: Color, shell_visible: bool) {
+    let label = shell_button_label(shell_visible);
+    let w = (UnicodeWidthStr::width(label) as u16).min(area.width);
+    let button = Rect { x: area.right() - w, width: w, ..area };
+    f.render_widget(
+        Paragraph::new(Span::styled(label, Style::default().fg(accent).add_modifier(Modifier::BOLD))),
+        button,
+    );
+    let area = Rect { width: area.width - w, ..area };
     let tabs = shells.iter().enumerate().map(|(index, shell)| {
         let label = tab_label(index, shell.name());
         let style = if index == active_tab {
@@ -978,23 +1052,64 @@ fn draw_legacy_overlay(f: &mut Frame, app: &mut App) {
     }
 }
 
-fn main_areas(body: Rect, hud_visible: bool) -> (Rect, Option<Rect>) {
-    if !hud_visible {
-        return (body, None);
+/// Which panes are shown and where the divider between them sits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Panes {
+    hud: bool,
+    shell: bool,
+    /// The shell's share of the body, in thousandths. Changed by dragging the divider.
+    split: u16,
+}
+
+impl Default for Panes {
+    fn default() -> Self {
+        Panes { hud: true, shell: true, split: 660 }
     }
+}
+
+const MIN_SPLIT: u16 = 150;
+const MAX_SPLIT: u16 = 850;
+
+/// Shell and HUD rectangles inside `body`; a hidden pane gets `None`.
+fn main_areas(body: Rect, panes: Panes) -> (Option<Rect>, Option<Rect>) {
+    match (panes.shell, panes.hud) {
+        (true, false) | (false, false) => return (Some(body), None),
+        (false, true) => return (None, Some(body)),
+        (true, true) => {}
+    }
+    let split = u32::from(panes.split.clamp(MIN_SPLIT, MAX_SPLIT));
     if body.width >= 100 {
-        let panes = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(66), Constraint::Percentage(34)])
-            .split(body);
-        (panes[0], Some(panes[1]))
+        let shell_w = (u32::from(body.width) * split / 1000) as u16;
+        let shell = Rect { width: shell_w, ..body };
+        let hud = Rect { x: body.x + shell_w, width: body.width - shell_w, ..body };
+        (Some(shell), Some(hud))
     } else {
-        let panes = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-            .split(body);
-        (panes[0], Some(panes[1]))
+        let shell_h = (u32::from(body.height) * split / 1000) as u16;
+        let shell = Rect { height: shell_h, ..body };
+        let hud = Rect { y: body.y + shell_h, height: body.height - shell_h, ..body };
+        (Some(shell), Some(hud))
     }
+}
+
+/// True when (column, row) is on the border between the shell and the HUD.
+fn on_divider(body: Rect, panes: Panes, column: u16, row: u16) -> bool {
+    let (Some(shell), Some(hud)) = main_areas(body, panes) else { return false };
+    if body.width >= 100 {
+        (row >= body.y && row < body.bottom()) && (column + 1 == shell.right() || column == hud.x)
+    } else {
+        (column >= body.x && column < body.right()) && (row + 1 == shell.bottom() || row == hud.y)
+    }
+}
+
+/// The split (in thousandths) that puts the divider under the mouse.
+fn split_at(body: Rect, column: u16, row: u16) -> u16 {
+    let (pos, start, len) = if body.width >= 100 {
+        (column, body.x, body.width)
+    } else {
+        (row, body.y, body.height)
+    };
+    let offset = u32::from(pos.saturating_sub(start)) + 1;
+    ((offset * 1000 / u32::from(len.max(1))) as u16).clamp(MIN_SPLIT, MAX_SPLIT)
 }
 
 fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, accent: Color, focused: bool) {
@@ -1123,10 +1238,10 @@ fn vt_color(color: vt100::Color, truecolor: bool) -> Color {
     }
 }
 
-fn shell_size(width: u16, height: u16, hud_visible: bool) -> (u16, u16) {
-    let area = Rect::new(0, 0, width, height);
+/// The area between the tab bar and the footer, or `None` when the terminal is too small to lay out.
+fn body_area(width: u16, height: u16) -> Option<Rect> {
     if width < 40 || height < 10 {
-        return (height.max(5), width.max(20));
+        return None;
     }
     let rows = Layout::default().direction(Direction::Vertical)
         .constraints([
@@ -1135,27 +1250,26 @@ fn shell_size(width: u16, height: u16, hud_visible: bool) -> (u16, u16) {
             Constraint::Min(3),
             Constraint::Length(1),
         ])
-        .split(area);
-    let (shell_area, _) = main_areas(rows[2], hud_visible);
+        .split(Rect::new(0, 0, width, height));
+    Some(rows[2])
+}
+
+fn shell_size(width: u16, height: u16, panes: Panes) -> (u16, u16) {
+    let Some(body) = body_area(width, height) else {
+        return (height.max(5), width.max(20));
+    };
+    // A hidden shell keeps running at the size it would have on its own.
+    let shell_area = main_areas(body, panes).0.unwrap_or(body);
     let inner = block("SHELL".into(), Color::Reset).inner(shell_area);
     (inner.height.max(1), inner.width.max(1))
 }
 
-fn shell_pane_area(width: u16, height: u16, hud_visible: bool) -> Rect {
-    let area = Rect::new(0, 0, width, height);
-    if width < 40 || height < 10 {
-        return area;
+/// Where the shell is drawn; empty when it is hidden.
+fn shell_pane_area(width: u16, height: u16, panes: Panes) -> Rect {
+    match body_area(width, height) {
+        Some(body) => main_areas(body, panes).0.unwrap_or_default(),
+        None => Rect::new(0, 0, width, height),
     }
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
-    main_areas(rows[2], hud_visible).0
 }
 
 fn is_shell_area(mouse: MouseEvent, area: Rect) -> bool {
@@ -1269,7 +1383,7 @@ fn footer(
     acc: Color,
     width: u16,
     session_mode: SessionMode,
-    hud_visible: bool,
+    panes: Panes,
 ) -> Line<'static> {
     let toggle_key = app.cfg.shell.toggle_key.as_str();
     if let Some(notice) = &app.notice {
@@ -1278,7 +1392,7 @@ fn footer(
             Style::default().fg(Color::Rgb(240, 200, 90)),
         );
     }
-    if !hud_visible {
+    if !panes.hud {
         return Line::from(vec![
             Span::raw(" "),
             Span::styled(toggle_key.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)),
@@ -1296,7 +1410,7 @@ fn footer(
     }
 
     let extra_hint = if app.overlay.is_none() && !app.searching {
-        format!("  {toggle_key} Switch · h Hide/show the HUD panel")
+        format!("  {toggle_key} Switch · h Hide/show the HUD panel · S shell")
     } else {
         format!("  {toggle_key} Switch")
     };
@@ -1307,7 +1421,9 @@ fn footer(
         line.spans.push(Span::styled(toggle_key.to_string(), Style::default().fg(acc).add_modifier(Modifier::BOLD)));
         line.spans.push(Span::styled(" Switch · ", Style::default().fg(DIM)));
         line.spans.push(Span::styled("h", Style::default().fg(acc).add_modifier(Modifier::BOLD)));
-        line.spans.push(Span::styled(" Hide/show the HUD panel", Style::default().fg(DIM)));
+        line.spans.push(Span::styled(" Hide/show the HUD panel · ", Style::default().fg(DIM)));
+        line.spans.push(Span::styled("S", Style::default().fg(acc).add_modifier(Modifier::BOLD)));
+        line.spans.push(Span::styled(if panes.shell { " Hide shell" } else { " Show shell" }, Style::default().fg(DIM)));
     } else {
         line.spans.push(Span::styled(extra_hint, Style::default().fg(DIM)));
     }
@@ -1451,39 +1567,74 @@ mod tests {
 
     #[test]
     fn undersized_terminals_keep_the_virtual_shell_size_safe() {
-        assert_eq!(shell_size(1, 1, false), (5, 20));
+        assert_eq!(shell_size(1, 1, Panes { hud: false, ..Panes::default() }), (5, 20));
     }
 
 
     #[test]
     fn shell_gets_the_primary_area_and_expands_when_hud_is_hidden() {
+        let both = Panes::default();
         let wide = Rect::new(0, 0, 120, 40);
-        let (wide_shell, wide_hud) = main_areas(wide, true);
-        let wide_hud = wide_hud.unwrap();
+        let (wide_shell, wide_hud) = main_areas(wide, both);
+        let (wide_shell, wide_hud) = (wide_shell.unwrap(), wide_hud.unwrap());
         assert!(wide_shell.width > wide_hud.width);
+        assert_eq!(wide_shell.width + wide_hud.width, wide.width);
 
         let narrow = Rect::new(0, 0, 80, 40);
-        let (narrow_shell, narrow_hud) = main_areas(narrow, true);
-        let narrow_hud = narrow_hud.unwrap();
+        let (narrow_shell, narrow_hud) = main_areas(narrow, both);
+        let (narrow_shell, narrow_hud) = (narrow_shell.unwrap(), narrow_hud.unwrap());
         assert_eq!(narrow_shell.width, narrow_hud.width);
         assert!(narrow_shell.height > narrow_hud.height);
 
-        assert_eq!(main_areas(wide, false), (wide, None));
+        assert_eq!(main_areas(wide, Panes { hud: false, ..both }), (Some(wide), None));
+        assert_eq!(main_areas(wide, Panes { shell: false, ..both }), (None, Some(wide)));
+    }
+
+    #[test]
+    fn dragging_the_divider_moves_the_split() {
+        let body = Rect::new(0, 4, 200, 30);
+        let panes = Panes::default();
+        let (shell, hud) = main_areas(body, panes);
+        let (shell, hud) = (shell.unwrap(), hud.unwrap());
+        assert!(on_divider(body, panes, shell.right() - 1, 10));
+        assert!(on_divider(body, panes, hud.x, 10));
+        assert!(!on_divider(body, panes, 10, 10));
+        assert!(!on_divider(body, Panes { shell: false, ..panes }, hud.x, 10));
+
+        let moved = Panes { split: split_at(body, 99, 10), ..panes };
+        assert_eq!(main_areas(body, moved).0.unwrap().right(), 100);
+        assert_eq!(split_at(body, 0, 10), MIN_SPLIT);
+        assert_eq!(split_at(body, 199, 10), MAX_SPLIT);
+    }
+
+    #[test]
+    fn shell_button_sits_at_the_right_of_the_tab_bar() {
+        assert!(on_shell_button(120, 40, true, 119, 3));
+        assert!(!on_shell_button(120, 40, true, 50, 3));
+        assert!(!on_shell_button(120, 40, true, 119, 4));
+        let mut panes = Panes::default();
+        let mut mode = SessionMode::Shell;
+        let mut copy = None;
+        toggle_shell(&mut panes, &mut mode, &mut copy);
+        assert!(!panes.shell && panes.hud);
+        assert_eq!(mode, SessionMode::Nav);
+        toggle_shell(&mut panes, &mut mode, &mut copy);
+        assert!(panes.shell);
     }
 
     #[test]
     fn footer_reports_the_active_focus_and_hud_visibility_keys() {
         let app = App::new(Config::default(), std::env::current_dir().unwrap());
-        assert!(footer(&app, Color::White, 100, SessionMode::Nav, true)
+        assert!(footer(&app, Color::White, 100, SessionMode::Nav, Panes::default())
             .to_string()
             .contains("Switch"));
-        assert!(footer(&app, Color::White, 100, SessionMode::Nav, true)
+        assert!(footer(&app, Color::White, 100, SessionMode::Nav, Panes::default())
             .to_string()
             .contains("Hide/show the HUD panel"));
-        assert!(footer(&app, Color::White, 100, SessionMode::Shell, true)
+        assert!(footer(&app, Color::White, 100, SessionMode::Shell, Panes::default())
             .to_string()
             .contains("keys go to shell"));
-        assert!(footer(&app, Color::White, 100, SessionMode::Shell, false)
+        assert!(footer(&app, Color::White, 100, SessionMode::Shell, Panes { hud: false, ..Panes::default() })
             .to_string()
             .contains("Hide/show the HUD panel"));
     }
