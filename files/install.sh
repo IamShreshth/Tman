@@ -157,6 +157,14 @@ fi
 
 success "Installed tman executable to: ${BOLD}$BIN_DIR/tman${RESET}"
 
+# Remove stale shadow copy if switching between ~/.local/bin and ~/.cargo/bin
+for OTHER_DIR in "$HOME/.local/bin" "$HOME/.cargo/bin"; do
+    if [[ -f "$OTHER_DIR/tman" ]] && ! [[ "$OTHER_DIR/tman" -ef "$BIN_DIR/tman" ]]; then
+        rm -f "$OTHER_DIR/tman"
+        info "Removed older duplicate binary at ${OTHER_DIR}/tman"
+    fi
+done
+
 # --- PATH Verification ---
 PATH_NEEDS_UPDATE=false
 case ":$PATH:" in

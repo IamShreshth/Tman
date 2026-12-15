@@ -115,6 +115,7 @@ See [docs/linux.md](docs/linux.md) for clipboard and distro notes.
 - **Right pane (HUD)** — the interactive nav/action panel.
 - Press the **toggle key** (`Ctrl+Space` on Linux, `Shift+S` on macOS) to move keyboard focus between panes.
 - Press `h` (HUD focused) to hide/show the HUD and give the shell the full width; the toggle key brings it back.
+- Click `◧ hide shell` in the tab bar to hide/show the shell pane, and drag the divider between panes with your mouse to resize the split.
 
 ---
 
@@ -129,7 +130,7 @@ See [docs/linux.md](docs/linux.md) for clipboard and distro notes.
 | `Ctrl+T` | Open a new shell tab |
 | `Ctrl+W` | Close the current shell tab (asks first if a program is still running in it) |
 | `Ctrl+←` / `Ctrl+→` | Switch between shell tabs (NAV focus only) |
-| Mouse | Click a tab to switch to it · click a HUD item to select it, click again to open it · scroll the HUD list · click the shell to focus it |
+| Mouse | Click a tab to switch to it · click `◧ hide shell` to hide/show the shell · drag the split divider to resize · click a HUD item to select it, click again to open it · scroll the HUD list · click the shell to focus it |
 
 ### Shell focus (`SHELL` mode)
 
