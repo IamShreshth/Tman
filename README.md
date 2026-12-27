@@ -148,6 +148,7 @@ See [docs/linux.md](docs/linux.md) for clipboard and distro notes.
 | `→` | File browser | Open highlighted directory |
 | `←` / `Backspace` | Submenus | Go to parent directory / previous view |
 | `b` | Menu / Files | Bookmark current or highlighted directory |
+| `Ctrl+G` | History / Run / Pinned Cmd | Pin or unpin the highlighted command |
 | `d` or `x` | Bookmarks | Delete highlighted bookmark |
 | `Space` | Git changed files | Stage / unstage file |
 | `Q` | File browser | `cd` shell into browsed directory |
@@ -160,6 +161,14 @@ See [docs/linux.md](docs/linux.md) for clipboard and distro notes.
 | `Esc` | Any view | Clear search / close modal / go back one level; at the main menu, focus the shell (never quits the session) |
 | `Ctrl+C` | Any view | Focus the shell (does not quit, so running programs survive) |
 | `q` / `Ctrl+D` | Any view | Quit tman (asks first if a tab is still running something). Your terminal ends up in the embedded shell's folder |
+
+### Pinned commands
+
+Find a command in **History** or **Run**, highlight it, and press `Ctrl+G`. Open **Pinned Cmd** from the main menu to find it; `Enter` runs it and `Tab` puts it in the shell for editing. Press `Ctrl+G` again on the command to unpin it. For example, run `du -h --max-depth=1 | sort -h` once, then pin it from History to reuse it in other directories.
+
+In **Pinned Cmd**, press `d` on a command to add or edit a short description. Press `Enter` to save it or `Esc` to cancel.
+
+Pins are stored separately from directory bookmarks in `~/.config/tman/pinned-commands.json` (or under `$XDG_CONFIG_HOME/tman`). Commands run in the current directory unless the saved command itself changes directory; some discovered project commands include a `cd` to the project root. Pins are stored as plain text, so avoid pinning commands containing secrets.
 
 ### Explain (plain-English command help)
 

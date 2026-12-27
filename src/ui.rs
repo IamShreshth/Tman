@@ -237,7 +237,8 @@ fn run_mode(overlay_mode: bool) -> io::Result<Option<String>> {
             };
             let shell = &mut shells[active_tab];
             match input {
-                Event::Key(k) if k.kind == KeyEventKind::Press && toggle_key.matches(k) => {
+                Event::Key(k) if k.kind == KeyEventKind::Press && toggle_key.matches(k)
+                    && !matches!(app.overlay, Some(Overlay::Description { .. })) => {
                     copy_mode = None;
                     session_mode = match session_mode {
                         SessionMode::Nav if !panes.shell => {
@@ -1359,6 +1360,7 @@ fn draw_list(f: &mut Frame, app: &mut App, area: Rect, acc: Color, focused: bool
     if items.is_empty() {
         let msg = if app.mode == Mode::Git && app.git.is_none() { "Not inside a git repository." }
             else if app.mode == Mode::Bookmarks { "No bookmarks pinned yet. Press 'b' in Navigate or Menu to pin a folder." }
+            else if app.mode == Mode::PinnedCmds && app.query.is_empty() { "No pinned commands. Press Ctrl+G on a command in History or Run." }
             else if app.query.is_empty() { "Nothing here." } else { "No matches." };
         f.render_widget(Paragraph::new(msg).style(Style::default().fg(DIM)), list_area);
     } else {
@@ -1459,7 +1461,9 @@ fn footer_keys(mode: &Mode, searching: bool, overlay: bool) -> Vec<(&'static str
         Mode::Menu => &[("↑↓", "Move"), ("Enter", "Open"), ("b", "Bookmark dir"), ("Esc", "Close")][..],
         Mode::Files => &[("b", "Bookmark"), (".", "Hidden"), ("Enter", "cd / open"), ("↑↓", "Move"), ("→", "Enter dir"), ("←", "Parent"), ("Q", "cd & quit"), ("Tab", "Actions"), ("/", "Search"), ("Esc", "Close")][..],
         Mode::Bookmarks => &[("↑↓", "Move"), ("Enter", "Jump / cd"), ("d / x", "Delete pin"), ("←", "Back"), ("Esc", "Close")][..],
-        Mode::History => &[("type", "Search"), ("↑↓", "Move"), ("Enter", "Run"), ("Tab", "Edit first"), ("←", "Back"), ("Esc", "Close")][..],
+        Mode::History => &[("type", "Search"), ("↑↓", "Move"), ("Ctrl+G", "Pin command"), ("Enter", "Run"), ("Tab", "Edit first"), ("←", "Back"), ("Esc", "Close")][..],
+        Mode::Run => &[("↑↓", "Move"), ("Ctrl+G", "Pin command"), ("Enter", "Run"), ("Tab", "Edit first"), ("/", "Search"), ("Esc", "Close")][..],
+        Mode::PinnedCmds => &[("↑↓", "Move"), ("d", "Description"), ("Ctrl+G", "Unpin"), ("Enter", "Run"), ("Tab", "Edit first"), ("/", "Search"), ("Esc", "Close")][..],
         Mode::Find => &[("type", "Search"), ("↑↓", "Move"), ("Enter", "cd / open"), ("Tab", "Actions"), ("←", "Back"), ("Esc", "Close")][..],
         Mode::GitFiles => &[("↑↓", "Move"), ("Space", "Stage/Unstage"), ("Enter", "Actions"), ("/", "Search"), ("←", "Back"), ("Esc", "Close")][..],
         Mode::Theme => &[("↑↓", "Move"), ("Enter", "Apply & Save"), ("←", "Back"), ("Esc", "Close")][..],
@@ -1814,9 +1818,19 @@ mod tests {
 }
 
 fn draw_overlay(f: &mut Frame, ov: &Overlay, acc: Color, area: Rect) {
+    if let Overlay::Description { command, text } = ov {
+        let lines = vec![Line::raw(format!(" {command}")), Line::raw(""), Line::raw(format!(" {text}▏")), Line::raw(""), Line::raw(" Enter: save  ·  Esc: cancel")];
+        let w = area.width.saturating_sub(4).min(72);
+        let h = (lines.len() as u16 + 2).min(area.height);
+        let r = Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height.saturating_sub(h)) / 2, width: w, height: h };
+        f.render_widget(Clear, r);
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(block("DESCRIPTION".into(), acc)), r);
+        return;
+    }
     let (title, color, cmd, reason) = match ov {
         Overlay::Danger(c, r) => ("WARNING: DESTRUCTIVE ACTION", Color::Rgb(240, 100, 100), c, Some(*r)),
         Overlay::Preview(c) => ("COMMAND PREVIEW", acc, c, None),
+        Overlay::Description { .. } => unreachable!(),
     };
     let mut lines: Vec<Line> = vec![Line::raw("")];
     if let Some(r) = reason { lines.push(Line::raw(format!(" {r}"))); lines.push(Line::raw("")); lines.push(Line::styled(" Command:", Style::default().fg(DIM))); }

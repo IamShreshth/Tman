@@ -1,4 +1,4 @@
-use crate::{config::Config, explain, fs as tfs, fuzzy, git, history, run, safety, sys};
+use crate::{config::Config, explain, fs as tfs, fuzzy, git, history, pins, run, safety, sys};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
 use std::collections::HashMap;
@@ -15,13 +15,13 @@ impl Cmd {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum Mode { Menu, Files, History, Find, Git, GitFiles, GitBranches, GitStashes, Run, Ports, Actions(PathBuf), Theme, Bookmarks, Explain, ExplainCmd(String) }
+pub enum Mode { Menu, Files, History, Find, Git, GitFiles, GitBranches, GitStashes, Run, PinnedCmds, Ports, Actions(PathBuf), Theme, Bookmarks, Explain, ExplainCmd(String) }
 impl Mode {
     pub fn title(&self) -> &'static str {
         match self {
             Mode::Menu => "ACTIONS", Mode::Files => "NAVIGATE", Mode::History => "HISTORY", Mode::Find => "SEARCH",
             Mode::Git => "GIT", Mode::GitFiles => "CHANGED FILES", Mode::GitBranches => "BRANCHES", Mode::GitStashes => "STASHES",
-            Mode::Run => "RUN", Mode::Ports => "ACTIVE PORTS", Mode::Actions(_) => "FILE ACTIONS",
+            Mode::Run => "RUN", Mode::PinnedCmds => "PINNED CMD", Mode::Ports => "ACTIVE PORTS", Mode::Actions(_) => "FILE ACTIONS",
             Mode::Theme => "THEMES", Mode::Bookmarks => "BOOKMARKS",
             Mode::Explain | Mode::ExplainCmd(_) => "EXPLAIN",
         }
@@ -57,7 +57,7 @@ pub enum Action {
     Quit,
 }
 
-pub enum Overlay { Danger(Cmd, &'static str), Preview(Cmd) }
+pub enum Overlay { Danger(Cmd, &'static str), Preview(Cmd), Description { command: String, text: String } }
 #[derive(Default, Clone)]
 pub struct Preview { pub title: String, pub lines: Vec<String> }
 
@@ -86,6 +86,8 @@ pub struct App {
     pub list_area: Option<ratatui::layout::Rect>,
     pub show_hidden: bool,
     hist: Option<Vec<String>>,
+    pinned_commands: Vec<pins::Pin>,
+    pins_path: PathBuf,
     /// Commands run in the embedded shells this session, oldest first. The shell only writes its
     /// history file on exit, so these would otherwise be missing from History.
     session_hist: Vec<String>,
@@ -95,11 +97,17 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Config, cwd: PathBuf) -> App {
+        let pins_path = pins::path();
+        let (pinned_commands, pins_error) = match pins::load(&pins_path) {
+            Ok(commands) => (commands, None),
+            Err(e) => (vec![], Some(format!("Cannot load pinned commands: {e}"))),
+        };
         let mut a = App {
             show_hidden: cfg.ui.show_hidden, git: git::info(&cwd), start_cwd: cwd.clone(), cwd, cfg,
             mode: Mode::Menu, stack: vec![], items: vec![], filtered: vec![], sel: 0, query: String::new(),
             searching: false, overlay: None, preview: Preview::default(), ctx_cache: None, entered: Instant::now(),
-            quit: false, result: None, notice: None, requested_action: None, state: ListState::default(), hist: None,
+            quit: false, result: None, notice: pins_error, requested_action: None, state: ListState::default(), hist: None,
+            pinned_commands, pins_path,
             explain_cache: HashMap::new(), session_hist: vec![], list_area: None,
         };
         a.rebuild();
@@ -126,10 +134,12 @@ impl App {
                 act("Search", "Find files and folders below here", "⌕", Outcome::Goto(Mode::Find)),
                 act("Git", "Repository state and operations", "⎇", Outcome::Goto(Mode::Git)),
                 act("Run", "Commands discovered in this project", "▶", Outcome::Goto(Mode::Run)),
+                act("Pinned Cmd", "Run your pinned commands", "★", Outcome::Goto(Mode::PinnedCmds)),
                 act("Ports", "Inspect listening ports & kill processes", "◉", Outcome::Goto(Mode::Ports)),
                 act("Explain", "What a command does, in plain words (no man-page jargon)", "?", Outcome::Goto(Mode::Explain)),
                 act("Theme", "Choose an accent color theme", "#", Outcome::Goto(Mode::Theme)),
             ],
+            Mode::PinnedCmds => self.pinned_commands.iter().map(|pin| act(&pin.command, &pin.description, "★", Outcome::Emit(Cmd::run(pin.command.clone())))).collect(),
             Mode::Bookmarks => {
                 let mut v: Vec<Item> = self.cfg.bookmarks.iter().map(|b| {
                     let p = PathBuf::from(b);
@@ -358,6 +368,10 @@ impl App {
     /// Pasted text goes into the search box when it is open; otherwise it is ignored rather than
     /// being replayed as hotkeys.
     pub fn paste(&mut self, text: &str) {
+        if let Some(Overlay::Description { text: description, .. }) = &mut self.overlay {
+            description.extend(text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200usize.saturating_sub(description.chars().count())));
+            return;
+        }
         if !self.searching || self.overlay.is_some() { return; }
         let clean: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         self.query.push_str(clean.trim_end());
@@ -415,6 +429,9 @@ impl App {
         };
         let mode = self.mode.clone();
         self.preview = match mode {
+            Mode::PinnedCmds => {
+                Preview { title: "PINNED COMMAND".into(), lines: vec![a.name.clone(), String::new(), a.desc.clone(), String::new(), "Enter: run · Tab: edit · d: description · Ctrl+G: unpin".into()] }
+            }
             Mode::Menu => self.cached_context(),
             Mode::GitFiles => {
                 let p = a.path.clone().unwrap();
@@ -627,12 +644,36 @@ impl App {
     pub fn on_key(&mut self, k: KeyEvent) -> Action {
         self.requested_action = None;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if matches!(self.overlay, Some(Overlay::Description { .. })) {
+            let ov = self.overlay.take().unwrap();
+            self.on_overlay_key(ov, k);
+            return self.take_action();
+        }
         if ctrl && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('d')) {
             self.request_action(Action::Quit);
             return self.take_action();
         }
+        if self.mode == Mode::PinnedCmds && !self.searching && !ctrl && k.code == KeyCode::Char('d') {
+            if let Some(i) = self.current() {
+                self.overlay = Some(Overlay::Description { command: self.items[i].name.clone(), text: self.items[i].desc.clone() });
+            }
+            return self.take_action();
+        }
         if let Some(ov) = self.overlay.take() {
             self.on_overlay_key(ov, k);
+            return self.take_action();
+        }
+        if ctrl && k.code == KeyCode::Char('g') && matches!(self.mode, Mode::History | Mode::Run | Mode::PinnedCmds) {
+            if let Some(Outcome::Emit(cmd)) = self.current().map(|i| self.items[i].out.clone()) {
+                match pins::toggle(&self.pins_path, &cmd.text) {
+                    Ok((commands, added)) => {
+                        self.pinned_commands = commands;
+                        self.notice = Some(if added { "Command added to Pinned Cmd." } else { "Command unpinned." }.into());
+                        self.rebuild();
+                    }
+                    Err(e) => self.notice = Some(format!("Cannot save pinned commands: {e}")),
+                }
+            }
             return self.take_action();
         }
         match k.code {
@@ -667,7 +708,7 @@ impl App {
             KeyCode::Left if !self.searching || self.query.is_empty() => { if self.mode == Mode::Files { self.parent() } else { self.back() } }
             KeyCode::Right if !self.searching || self.query.is_empty() => match (&self.mode, self.current()) {
                 (Mode::Files, Some(i)) => { if self.items[i].is_dir { let p = self.items[i].path.clone().unwrap(); self.chdir(p, None); } }
-                (Mode::Menu | Mode::Git | Mode::GitFiles | Mode::Run | Mode::Explain, Some(_)) => self.activate(false),
+                (Mode::Menu | Mode::Git | Mode::GitFiles | Mode::Run | Mode::PinnedCmds | Mode::Explain, Some(_)) => self.activate(false),
                 _ => {}
             },
             KeyCode::Char(c) if !ctrl && self.searching => { self.query.push(c); self.refilter(); }
@@ -746,6 +787,22 @@ impl App {
         }
     }
     fn on_overlay_key(&mut self, ov: Overlay, k: KeyEvent) {
+        if let Overlay::Description { command, mut text } = ov {
+            match k.code {
+                KeyCode::Enter => match pins::describe(&self.pins_path, &command, &text) {
+                    Ok(commands) => { self.pinned_commands = commands; self.notice = Some("Description saved.".into()); self.rebuild(); }
+                    Err(e) => { self.notice = Some(format!("Cannot save description: {e}")); self.overlay = Some(Overlay::Description { command, text }); }
+                },
+                KeyCode::Esc => {}
+                KeyCode::Backspace => { text.pop(); self.overlay = Some(Overlay::Description { command, text }); }
+                KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && text.chars().count() < 200 => {
+                    text.push(c);
+                    self.overlay = Some(Overlay::Description { command, text });
+                }
+                _ => self.overlay = Some(Overlay::Description { command, text }),
+            }
+            return;
+        }
         match (ov, k.code) {
             (Overlay::Danger(c, _) | Overlay::Preview(c), KeyCode::Enter) => self.finish(c),
             (Overlay::Danger(mut c, _) | Overlay::Preview(mut c), KeyCode::Char('e' | 'E')) => { c.exec = false; self.finish(c) }
@@ -856,6 +913,46 @@ mod tests {
         app.goto(Mode::History);
         let names: Vec<_> = app.items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["cargo test", "git status", "ls -la"]);
+    }
+
+    #[test]
+    fn pin_history_and_project_commands_without_changing_directory_bookmarks() {
+        let dir = std::env::temp_dir().join(format!("tman-app-pins-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.pins_path = dir.join("pins.json");
+        app.pinned_commands.clear();
+        app.cfg.bookmarks = vec!["/existing/bookmark".into()];
+        app.hist = Some(vec!["du -h --max-depth=1 | sort -h".into()]);
+        app.goto(Mode::History);
+        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert_eq!(pins::load(&app.pins_path).unwrap()[0].command, app.hist.as_ref().unwrap()[0]);
+        app.goto(Mode::Menu);
+        assert!(!app.items.iter().any(|item| item.name == "du -h --max-depth=1 | sort -h"));
+        app.sel = app.filtered.iter().position(|&i| app.items[i].name == "Pinned Cmd").unwrap();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.mode, Mode::PinnedCmds);
+        app.sel = app.filtered.iter().position(|&i| app.items[i].name == "du -h --max-depth=1 | sort -h").unwrap();
+        press(&mut app, KeyCode::Char('d'));
+        app.paste("Folder sizes");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(pins::load(&app.pins_path).unwrap()[0].description, "Folder sizes");
+        assert_eq!(app.items[app.current().unwrap()].desc, "Folder sizes");
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(pins::load(&app.pins_path).unwrap()[0].description, "Folder sizes");
+        assert_eq!(press(&mut app, KeyCode::Tab), Action::Insert("du -h --max-depth=1 | sort -h".into()));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Run("du -h --max-depth=1 | sort -h".into()));
+        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert!(pins::load(&app.pins_path).unwrap().is_empty());
+        assert_eq!(app.cfg.bookmarks, ["/existing/bookmark"]);
+        app.goto(Mode::Run);
+        let command = match &app.items[app.current().unwrap()].out { Outcome::Emit(cmd) => cmd.text.clone(), _ => panic!("expected command") };
+        app.on_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL));
+        assert_eq!(pins::load(&app.pins_path).unwrap()[0].command, command);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
