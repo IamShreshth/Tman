@@ -327,10 +327,15 @@ impl App {
         self.stack.push(old);
         self.enter_mode();
     }
+    fn reset_scroll(&mut self) {
+        self.sel = 0;
+        *self.state.offset_mut() = 0;
+    }
     fn enter_mode(&mut self) {
         self.query.clear();
         self.searching = self.mode.auto_search();
         self.entered = Instant::now();
+        self.reset_scroll();
         self.rebuild();
     }
     fn back(&mut self) {
@@ -344,6 +349,7 @@ impl App {
         self.git = git::info(&self.cwd);
         self.ctx_cache = None;
         self.query.clear();
+        self.reset_scroll();
         self.rebuild();
         if let Some(s) = select {
             let pos = self.filtered.iter().position(|&i| self.items[i].path.as_deref() == Some(s.as_path()));
@@ -363,6 +369,7 @@ impl App {
         self.cwd = cwd;
         self.git = git::info(&self.cwd);
         self.ctx_cache = None;
+        self.reset_scroll();
         self.rebuild();
     }
     /// Pasted text goes into the search box when it is open; otherwise it is ignored rather than
@@ -1019,5 +1026,29 @@ mod tests {
         assert_eq!(app.start_cwd, cwd);
         app.emit(Cmd::run("ls"));
         assert_eq!(app.take_action(), Action::Run("ls".into()));
+    }
+
+    #[test]
+    fn changing_directory_or_mode_resets_selection_and_scroll_offset() {
+        let mut app = App::new(Config::default(), std::env::current_dir().unwrap());
+        app.goto(Mode::Files);
+
+        app.sel = 5;
+        *app.state.offset_mut() = 3;
+        app.follow_shell_cwd(std::env::temp_dir());
+        assert_eq!(app.sel, 0);
+        assert_eq!(app.state.offset(), 0);
+
+        app.sel = 5;
+        *app.state.offset_mut() = 3;
+        app.chdir(std::env::current_dir().unwrap(), None);
+        assert_eq!(app.sel, 0);
+        assert_eq!(app.state.offset(), 0);
+
+        app.sel = 5;
+        *app.state.offset_mut() = 3;
+        app.goto(Mode::Theme);
+        assert_eq!(app.sel, 0);
+        assert_eq!(app.state.offset(), 0);
     }
 }
