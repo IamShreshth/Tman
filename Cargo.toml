@@ -13,6 +13,7 @@ toml = "0.8"
 unicode-width = "0.1"
 portable-pty = "0.9"
 vt100 = "0.16"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.3"
