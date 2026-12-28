@@ -75,6 +75,8 @@ pub struct App {
     pub searching: bool,
     pub overlay: Option<Overlay>,
     pub preview: Preview,
+    pub preview_image: Option<PathBuf>,
+    pub image_cache: Option<(PathBuf, u16, u16, Vec<ratatui::text::Line<'static>>)>,
     ctx_cache: Option<Preview>,
     pub entered: Instant,
     pub quit: bool,
@@ -105,7 +107,7 @@ impl App {
         let mut a = App {
             show_hidden: cfg.ui.show_hidden, git: git::info(&cwd), start_cwd: cwd.clone(), cwd, cfg,
             mode: Mode::Menu, stack: vec![], items: vec![], filtered: vec![], sel: 0, query: String::new(),
-            searching: false, overlay: None, preview: Preview::default(), ctx_cache: None, entered: Instant::now(),
+            searching: false, overlay: None, preview: Preview::default(), preview_image: None, image_cache: None, ctx_cache: None, entered: Instant::now(),
             quit: false, result: None, notice: pins_error, requested_action: None, state: ListState::default(), hist: None,
             pinned_commands, pins_path,
             explain_cache: HashMap::new(), session_hist: vec![], list_area: None,
@@ -407,6 +409,7 @@ impl App {
 
     // ---------- preview / context ----------
     pub fn update_preview(&mut self) {
+        self.preview_image = None;
         let Some(a) = self.current().map(|i| self.items[i].clone()) else {
             self.preview = if self.mode == Mode::Menu {
                 self.cached_context()
@@ -449,8 +452,13 @@ impl App {
             }
             Mode::Files | Mode::Find => {
                 let p = a.path.clone().unwrap();
-                let lines = if a.is_dir { tfs::list_dir(&p, self.show_hidden).into_iter().take(80).map(|e| if e.is_dir { format!("▸ {}/", e.name) } else { format!("  {}", e.name) }).collect() } else { tfs::head(&p, 80) };
-                Preview { title: a.name.clone(), lines }
+                if !a.is_dir && is_image(&p) {
+                    self.preview_image = Some(p);
+                    Preview { title: a.name.clone(), lines: vec![] }
+                } else {
+                    let lines = if a.is_dir { tfs::list_dir(&p, self.show_hidden).into_iter().take(80).map(|e| if e.is_dir { format!("▸ {}/", e.name) } else { format!("  {}", e.name) }).collect() } else { tfs::head(&p, 80) };
+                    Preview { title: a.name.clone(), lines }
+                }
             }
             Mode::Bookmarks => {
                 let p = a.path.clone().unwrap_or_else(|| PathBuf::from(&a.desc));
@@ -810,6 +818,12 @@ impl App {
             (ov, _) => self.overlay = Some(ov),
         }
     }
+}
+
+pub fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"))
 }
 
 pub fn clipboard() -> Option<&'static str> {
