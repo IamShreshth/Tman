@@ -276,14 +276,23 @@ impl App {
 
     fn path_action(&self, name: String, path: PathBuf, is_dir: bool, editor: &str) -> Item {
         let q = self.rel(&path);
-        let cmd = if is_dir { format!("cd -- {}", tfs::shell_quote(&path.to_string_lossy())) } else { format!("{editor} {q}") };
+        let out = if is_dir {
+            Outcome::Emit(Cmd::run(format!("cd -- {}", tfs::shell_quote(&path.to_string_lossy()))))
+        } else if is_image(&path) {
+            match system_opener() {
+                Some(op) => Outcome::Emit(Cmd::run(format!("{op} {q}"))),
+                None => Outcome::Goto(Mode::Actions(path.clone())),
+            }
+        } else {
+            Outcome::Emit(Cmd::run(format!("{editor} {q}")))
+        };
         let shown = if is_dir && !name.ends_with('/') { format!("{name}/") } else { name };
         let icon = if is_dir {
             if self.cfg.is_bookmarked(&path.to_string_lossy()) { "*" } else { "▸" }
         } else {
             "·"
         };
-        Item { path: Some(path), is_dir, ..act(&shown, "", icon, Outcome::Emit(Cmd::run(cmd))) }
+        Item { path: Some(path), is_dir, ..act(&shown, "", icon, out) }
     }
 
     // ---------- state helpers ----------
@@ -1033,5 +1042,18 @@ mod tests {
         assert_eq!(app.start_cwd, cwd);
         app.emit(Cmd::run("ls"));
         assert_eq!(app.take_action(), Action::Run("ls".into()));
+    }
+
+    #[test]
+    fn images_open_with_system_viewer_instead_of_editor() {
+        let app = App::new(Config::default(), std::env::current_dir().unwrap());
+        let img = app.path_action("photo.jpg".into(), app.cwd.join("photo.jpg"), false, "vi");
+        match img.out {
+            Outcome::Emit(c) => assert!(!c.text.starts_with("vi ")),
+            Outcome::Goto(Mode::Actions(_)) => {}
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let txt = app.path_action("notes.txt".into(), app.cwd.join("notes.txt"), false, "vi");
+        assert!(matches!(txt.out, Outcome::Emit(c) if c.text == "vi notes.txt"));
     }
 }
