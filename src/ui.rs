@@ -1146,19 +1146,60 @@ fn draw_hud(f: &mut Frame, app: &mut App, area: Rect, accent: Color, focused: bo
     }
 }
 
-fn draw_preview(f: &mut Frame, app: &App, area: Rect, accent: Color) {
+fn draw_preview(f: &mut Frame, app: &mut App, area: Rect, accent: Color) {
     let title = if app.mode == Mode::Menu {
         "MISSION CONTROL".to_string()
     } else {
         format!("PREVIEW  {}", app.preview.title.chars().take(40).collect::<String>())
     };
+    let panel = block(title, DIM);
+    if let Some(path) = app.preview_image.clone() {
+        let inner = panel.inner(area);
+        let cache_hit = app.image_cache.as_ref().is_some_and(|(p, w, h, _)| p == &path && *w == inner.width && *h == inner.height);
+        if !cache_hit && inner.width > 0 && inner.height > 0 {
+            let lines = render_image_halfblocks(&path, inner.width, inner.height);
+            app.image_cache = Some((path, inner.width, inner.height, lines));
+        }
+        let lines = app.image_cache.as_ref().map(|(_, _, _, l)| l.clone()).unwrap_or_default();
+        f.render_widget(Paragraph::new(lines).block(panel), area);
+        return;
+    }
     let lines: Vec<Line> = app.preview.lines.iter().map(|l| style_preview_line(l, accent)).collect();
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })
-            .block(block(title, DIM)),
+            .block(panel),
         area,
     );
+}
+
+// ponytail: decodes synchronously on cache miss; move to a background thread if large images stall scrolling
+fn render_image_halfblocks(path: &Path, w: u16, h: u16) -> Vec<Line<'static>> {
+    let img = match image::open(path) {
+        Ok(img) => img,
+        Err(e) => return vec![Line::from(format!("(cannot preview image: {e})"))],
+    };
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let scale = (w as f32 / iw).min((h as f32 * 2.0) / ih);
+    let tw = (iw * scale).round().max(1.0) as u32;
+    let th = (ih * scale).round().max(1.0) as u32;
+    let rgba = img.resize_exact(tw, th, image::imageops::FilterType::Triangle).to_rgba8();
+    let mut lines = Vec::with_capacity((th as usize).div_ceil(2));
+    for y in (0..th).step_by(2) {
+        let mut spans = Vec::with_capacity(tw as usize);
+        for x in 0..tw {
+            let top = rgba.get_pixel(x, y);
+            let bot = if y + 1 < th { rgba.get_pixel(x, y + 1) } else { top };
+            spans.push(Span::styled(
+                "▀",
+                Style::default()
+                    .fg(Color::Rgb(top[0], top[1], top[2]))
+                    .bg(Color::Rgb(bot[0], bot[1], bot[2])),
+            ));
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
 }
 
 fn draw_shell(
@@ -1556,6 +1597,22 @@ fn footer_line(keys: &[(&str, &str)], acc: Color, gap: usize) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renders_image_as_halfblock_lines() {
+        let path = std::env::temp_dir().join("tman-halfblock-test.png");
+        let img = image::RgbaImage::from_fn(2, 2, |_, y| {
+            if y == 0 { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([0, 0, 255, 255]) }
+        });
+        img.save(&path).unwrap();
+        assert!(crate::app::is_image(&path));
+        let lines = render_image_halfblocks(&path, 2, 1);
+        let _ = std::fs::remove_file(&path);
+        assert!(!lines.is_empty());
+        assert_eq!(lines[0].spans[0].content.as_ref(), "▀");
+        assert_eq!(lines[0].spans[0].style.fg, Some(Color::Rgb(255, 0, 0)));
+        assert_eq!(lines[0].spans[0].style.bg, Some(Color::Rgb(0, 0, 255)));
+    }
 
     #[test]
     fn shell_rgb_colors_fall_back_to_xterm_256_palette() {

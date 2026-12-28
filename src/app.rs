@@ -75,6 +75,8 @@ pub struct App {
     pub searching: bool,
     pub overlay: Option<Overlay>,
     pub preview: Preview,
+    pub preview_image: Option<PathBuf>,
+    pub image_cache: Option<(PathBuf, u16, u16, Vec<ratatui::text::Line<'static>>)>,
     ctx_cache: Option<Preview>,
     pub entered: Instant,
     pub quit: bool,
@@ -105,7 +107,7 @@ impl App {
         let mut a = App {
             show_hidden: cfg.ui.show_hidden, git: git::info(&cwd), start_cwd: cwd.clone(), cwd, cfg,
             mode: Mode::Menu, stack: vec![], items: vec![], filtered: vec![], sel: 0, query: String::new(),
-            searching: false, overlay: None, preview: Preview::default(), ctx_cache: None, entered: Instant::now(),
+            searching: false, overlay: None, preview: Preview::default(), preview_image: None, image_cache: None, ctx_cache: None, entered: Instant::now(),
             quit: false, result: None, notice: pins_error, requested_action: None, state: ListState::default(), hist: None,
             pinned_commands, pins_path,
             explain_cache: HashMap::new(), session_hist: vec![], list_area: None,
@@ -274,14 +276,23 @@ impl App {
 
     fn path_action(&self, name: String, path: PathBuf, is_dir: bool, editor: &str) -> Item {
         let q = self.rel(&path);
-        let cmd = if is_dir { format!("cd -- {}", tfs::shell_quote(&path.to_string_lossy())) } else { format!("{editor} {q}") };
+        let out = if is_dir {
+            Outcome::Emit(Cmd::run(format!("cd -- {}", tfs::shell_quote(&path.to_string_lossy()))))
+        } else if is_image(&path) {
+            match system_opener() {
+                Some(op) => Outcome::Emit(Cmd::run(format!("{op} {q}"))),
+                None => Outcome::Goto(Mode::Actions(path.clone())),
+            }
+        } else {
+            Outcome::Emit(Cmd::run(format!("{editor} {q}")))
+        };
         let shown = if is_dir && !name.ends_with('/') { format!("{name}/") } else { name };
         let icon = if is_dir {
             if self.cfg.is_bookmarked(&path.to_string_lossy()) { "*" } else { "▸" }
         } else {
             "·"
         };
-        Item { path: Some(path), is_dir, ..act(&shown, "", icon, Outcome::Emit(Cmd::run(cmd))) }
+        Item { path: Some(path), is_dir, ..act(&shown, "", icon, out) }
     }
 
     // ---------- state helpers ----------
@@ -407,6 +418,7 @@ impl App {
 
     // ---------- preview / context ----------
     pub fn update_preview(&mut self) {
+        self.preview_image = None;
         let Some(a) = self.current().map(|i| self.items[i].clone()) else {
             self.preview = if self.mode == Mode::Menu {
                 self.cached_context()
@@ -449,8 +461,13 @@ impl App {
             }
             Mode::Files | Mode::Find => {
                 let p = a.path.clone().unwrap();
-                let lines = if a.is_dir { tfs::list_dir(&p, self.show_hidden).into_iter().take(80).map(|e| if e.is_dir { format!("▸ {}/", e.name) } else { format!("  {}", e.name) }).collect() } else { tfs::head(&p, 80) };
-                Preview { title: a.name.clone(), lines }
+                if !a.is_dir && is_image(&p) {
+                    self.preview_image = Some(p);
+                    Preview { title: a.name.clone(), lines: vec![] }
+                } else {
+                    let lines = if a.is_dir { tfs::list_dir(&p, self.show_hidden).into_iter().take(80).map(|e| if e.is_dir { format!("▸ {}/", e.name) } else { format!("  {}", e.name) }).collect() } else { tfs::head(&p, 80) };
+                    Preview { title: a.name.clone(), lines }
+                }
             }
             Mode::Bookmarks => {
                 let p = a.path.clone().unwrap_or_else(|| PathBuf::from(&a.desc));
@@ -812,6 +829,12 @@ impl App {
     }
 }
 
+pub fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp"))
+}
+
 pub fn clipboard() -> Option<&'static str> {
     let path = std::env::var_os("PATH")?;
     [("pbcopy", "pbcopy"), ("wl-copy", "wl-copy"), ("xclip", "xclip -selection clipboard"), ("xsel", "xsel -b -i")]
@@ -1019,5 +1042,18 @@ mod tests {
         assert_eq!(app.start_cwd, cwd);
         app.emit(Cmd::run("ls"));
         assert_eq!(app.take_action(), Action::Run("ls".into()));
+    }
+
+    #[test]
+    fn images_open_with_system_viewer_instead_of_editor() {
+        let app = App::new(Config::default(), std::env::current_dir().unwrap());
+        let img = app.path_action("photo.jpg".into(), app.cwd.join("photo.jpg"), false, "vi");
+        match img.out {
+            Outcome::Emit(c) => assert!(!c.text.starts_with("vi ")),
+            Outcome::Goto(Mode::Actions(_)) => {}
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let txt = app.path_action("notes.txt".into(), app.cwd.join("notes.txt"), false, "vi");
+        assert!(matches!(txt.out, Outcome::Emit(c) if c.text == "vi notes.txt"));
     }
 }
